@@ -26,13 +26,13 @@ This document lists each known flaw. Each flaw has a level:
 | 4 | Deleted invite files stay in backups | Medium | Design limit |
 | 5 | The access key works like a password for the box | Medium | Design choice |
 | 6 | Every member can do everything | Medium | Design choice |
-| 7 | X25519 is not safe against future quantum computers | Medium | A fix is possible. |
+| 7 | Quantum computers: files copied before the upgrade | Low | Fixed for all new files. See below. |
 | 8 | Sizes, times and counts are not locked | Low | Design limit |
 | 9 | The passkey label shows the box name and an invited person's name | Low | Design choice |
 | 10 | An opened invite is lost on a reload or a closed tab | Low | Design choice |
 | 11 | A lost passkey means lost access | Low | A member can send a new link. |
 | 12 | No rate limits, no audit log | Low | Not built yet |
-| 13 | An open box can be used by code in the tab | Low | Limited: auto-lock, key object, Face ID for links |
+| 13 | An open box can be used by code in the tab | Low | Limited: auto-lock, Face ID for links. Since the post-quantum change, such code can also copy the key. |
 | 14 | Passkey PRF support is not the same everywhere | Low | Design limit |
 
 ## 1. The server sends the code that holds the keys
@@ -135,15 +135,17 @@ This is a deliberate choice. Encryption cannot make a member "read only": each m
 - Give access only to people you trust with the whole box.
 - A later version can keep deleted items for some days, so a member can undo a deletion.
 
-## 7. X25519 is not safe against future quantum computers
+## 7. Quantum computers: files copied before the upgrade
 
-**What:** A large quantum computer could break X25519 in the future. All age files in Vault Box use X25519: envelopes, items, names and invite files.
+**Fixed:** Every age file is now locked with age's hybrid `mlkem768x25519` recipient type: ML-KEM-768 (a post-quantum KEM) together with X25519. An attacker must break both. This covers envelopes, items, labels, names, invite files and the old key kept during an upgrade. Box keys, passkey keys and one-time keys are all hybrid keys. The server refuses any age file with another recipient type, also from outside systems.
 
-**Who can use it:** A person who copies the database now and keeps it for many years.
+The other cryptography is already safe against quantum computers: ChaCha20-Poly1305 (payloads), HKDF and HMAC-SHA-256 (the access key, the passkey PRF, header checks), and SHA-256 hashes. The passkey's own signature key (ES256 or Ed25519) only signs WebAuthn challenges, and nothing checks them: there is no login. HTTPS is the browser's and the host's: modern browsers already use a hybrid post-quantum key exchange (X25519MLKEM768) where the host supports it.
 
-**Effect:** They could unlock those files in the future.
+**What remains:**
 
-**Fix:** Use hybrid post-quantum keys. Typage has `generateHybridIdentity()`. The passkey key would then come from the PRF output through a hybrid key derivation. Other systems then need age 1.3 or later to add items.
+- **Old copies.** Boxes made before this change used X25519 only. A member's first open upgrades the box (see [2. Open a box](02-open-box.md#a-box-made-before-post-quantum-keys)). But a person who copied the database or a backup **before** the upgrade keeps X25519-only files. A future quantum computer could unlock those. Only a new box with new data avoids this.
+- **Boxes nobody opens again** stay X25519-only until a member opens them.
+- **Hybrid, not pure.** If ML-KEM-768 is broken one day, X25519 still protects the files, and the other way around.
 
 ## 8. Sizes, times and counts are not locked
 
@@ -195,7 +197,7 @@ This is a deliberate choice. Encryption cannot make a member "read only": each m
 **What:** While a box is open, the tab can unlock its files. Vault Box keeps this time short, and makes the key hard to take:
 
 - The box locks after 5 minutes without use, after 2 minutes hidden (another tab, a minimized window, another app on a phone), and when the page goes away. Lock removes the box private key, the access key, the screen, the last message and the download links. The **Lock** button also clears text that Vault Box copied; an automatic lock tries, but browsers often block it.
-- Where the browser has X25519 in WebCrypto (recent browsers), the box private key is a key object that cannot be exported. A script can use it while the box is open, but cannot copy it to keep the box after it locks. Other browsers keep the key as text.
+- Only a closure inside `keys.ts` holds the box private key, as bytes, so no reference leads to it. **This is weaker than before the post-quantum change.** The old X25519 key was a WebCrypto key object that no script could export. Browsers have no ML-KEM in WebCrypto yet, so JavaScript ([noble](https://github.com/paulmillr/noble-post-quantum)) now unlocks the files. A script that runs in the page can patch JavaScript built-ins (for example `Uint8Array.prototype.subarray`) and catch the key during an unlock. It can then keep the box after it locks. When browsers add ML-KEM to WebCrypto, the key can be a key object again.
 - Each invite link needs Face ID, because a link gives the box private key.
 - The join page removes the one-time key from the address bar at once. It keeps an opened invite only in memory (flaw 10).
 - Fields for secrets turn off cloud spellcheck, grammar add-ons and autocorrect. The page turns off browser translation, which sends the page text to a cloud service.
@@ -216,7 +218,8 @@ This is a deliberate choice. Encryption cannot make a member "read only": each m
 |---|---|
 | Expired invites kept the invite file. | The server deletes the row when a person uses the link, when a member cancels it, and after the time limit. |
 | A stopped join could not continue. | A canceled Face ID can try again. A reload cannot: see flaw 10. |
-| The tab never locked itself, and kept the box private key as text. | The box locks by itself. Where the browser allows it, the key is a key object that scripts cannot export. See flaw 13. |
+| The tab never locked itself, and kept the box private key as text. | The box locks by itself. See flaw 13. |
+| All files used X25519, which a future quantum computer could break. | All files use ML-KEM-768 + X25519. Old boxes are upgraded when opened. See flaw 7. The cost: the open box's key is no longer a key object that cannot be exported (flaw 13). |
 | **Share** gave out the box private key with no Face ID. | Each invite link needs Face ID. |
 | The join tab kept the one-time key in the address and the invite file in `sessionStorage`. Together they gave the box private key. | The page removes the key from the address at once, and keeps the invite in memory only. |
 | **Lock** left the last message, the download links and copied text. | **Lock** removes them. |

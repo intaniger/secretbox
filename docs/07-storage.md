@@ -4,7 +4,7 @@
 
 ## In short
 
-The database has four tables: `boxes`, `members`, `items` and `invites`. Each private value is an age file. The server cannot unlock any of them.
+The database has four tables: `boxes`, `members`, `items` and `invites`. Each private value is an age file, locked with age's post-quantum `mlkem768x25519` recipient type (ML-KEM-768 + X25519). The server refuses any other type. It cannot unlock any of them.
 
 The server keeps no accounts, no passwords, no email addresses, no passkey public keys and no sessions. It keeps the hash of each access key and each add key, not the keys.
 
@@ -17,10 +17,11 @@ erDiagram
   boxes ||--o{ invites : "has"
   boxes {
     text id PK "box ID = passkey user ID"
-    text public_key "age1..."
+    text public_key "age1pq1..."
     bytea name_locked "age file"
     text access_hash "SHA-256"
     text add_hash "SHA-256 or empty"
+    bytea old_key_locked "age file or empty"
     bigint created_at
   }
   members {
@@ -56,32 +57,33 @@ The values come from scenarios 1 to 5.
 
 | Column | Example | Locked? | What it is |
 |---|---|---|---|
-| `id` | `nbtYKFvPJE6MnspnIVuu4Q` | No | The box ID. Also the user ID of each passkey for this box. |
-| `public_key` | `age13aa297n0wgzsleu3hhsp…` | No | The box public key. Anybody may lock data with it. |
-| `name_locked` | age file, 212 bytes | **Yes** | "Finance 2026". |
-| `access_hash` | `1ee2b4af37da3c39…` | Hash | SHA-256 of the access key. |
-| `add_hash` | `2e8700659d1ccec3…` or empty | Hash | SHA-256 of the add key, if a member made one. |
+| `id` | `VqaQgwKerVQ6Ev1yw4Mckg` | No | The box ID. Also the user ID of each passkey for this box. |
+| `public_key` | `age1pq1ce9sxlyg8ez50dmf7…` (1,959 characters) | No | The box public key. Anybody may lock data with it. |
+| `name_locked` | age file, 1,671 bytes | **Yes** | "Finance 2026". |
+| `access_hash` | `bf83b8b8d2ade8d1…` | Hash | SHA-256 of the access key. |
+| `add_hash` | `50bf6bacb077ffe8…` or empty | Hash | SHA-256 of the add key, if a member made one. |
+| `old_key_locked` | empty | **Yes** | Only while an old (X25519) box is being upgraded: its old private key, locked to the new public key. Deleted when every item is locked again. See [2. Open a box](02-open-box.md#a-box-made-before-post-quantum-keys). |
 | `created_at` | `1795683600000` | No | The time, in milliseconds. |
 
 ### `members`
 
 | `box_id` | `credential_id` | `envelope` | `name_locked` |
 |---|---|---|---|
-| `nbtYKFvPJE6MnspnIVuu4Q` | `BB-I_WwmhQyoq3USEVPrvA` | age file, 274 bytes: the box private key, for Tiger's passkey key | age file, 228 bytes: `{"name":"","invitedBy":null}` |
-| `nbtYKFvPJE6MnspnIVuu4Q` | `AyIKBj8-mZ8hDc8Q1fb2PQ` | age file, 274 bytes: the box private key, for Nok's passkey key | age file, 229 bytes: `{"name":"Nok","invitedBy":""}` |
+| `VqaQgwKerVQ6Ev1yw4Mckg` | `evJp8TgEpnXykSlFN45Y5w` | age file, 1,736 bytes: the box private key, for Tiger's passkey key | age file, 1,687 bytes: `{"name":"","invitedBy":null}` |
+| `VqaQgwKerVQ6Ev1yw4Mckg` | `XHi_t7kX4y7FoPbODRZPjQ` | age file, 1,736 bytes: the box private key, for Nok's passkey key | age file, 1,688 bytes: `{"name":"Nok","invitedBy":""}` |
 
 ### `items`
 
 | `id` | `label_locked` | `data_locked` |
 |---|---|---|
-| `…` | age file, 262 bytes: `{"name":"note.txt",…,"addedBy":""}` | age file, 221 bytes: the note |
+| `…` | age file, 1,721 bytes: `{"name":"note.txt",…,"addedBy":""}` | age file, 1,680 bytes: the note |
 | `…` | empty | age file from an outside system |
 
 ### `invites`
 
 | `id` | `invite_file` | `name_locked` | `expires_at` |
 |---|---|---|---|
-| `crUC8B9PQQSYQ_-CBMvj7A` | age file, 315 bytes: the box private key and the names, for the one-time key | age file, 229 bytes: `{"name":"Nok","invitedBy":""}` | `1795770000000` |
+| `6fn36_2QiWbVVUKl0R01MA` | age file, 1,777 bytes: the box private key and the names, for the one-time key | age file, 1,688 bytes: `{"name":"Nok","invitedBy":""}` | `1795770000000` |
 
 When Nok opened the link, the server deleted this row.
 

@@ -32,9 +32,9 @@ The text `secretbox access key v1` keeps the app's old name, Secretbox, on purpo
 With the Finance 2026 values:
 
 ```
-box_private_key_bytes = 11ead6a26d3f3858c7b64820cc60dad4a15e59c7ec7e1a688e6c7f5dbf404c24
-access_key            = -opAqacwlYsMBtzqm8OLNy6fM6xa3MBHIPav8AuUxBI
-access_hash           = 1ee2b4af37da3c39ca453399e1f43b6108dd9ff6bdfa1885e9bddda5da79c412       ← the server keeps only this
+box_private_key_bytes = 7fdddb9f38d5927d4ca5c6cbb031aa7b275a170a551e525f848a82e05b7ec72a
+access_key            = Clx0HDsNxI9tw1pPCflgfRPMAXYlHu0eFrQIEPIe2u8
+access_hash           = bf83b8b8d2ade8d1a05132b9b052bcaeed0c5f6d971fddc78f3be3c3aa2d09c6       ← the server keeps only this
 ```
 
 The code is `accessKey()` in [web/src/keys.ts](../../web/src/keys.ts). It uses WebCrypto.
@@ -52,7 +52,7 @@ The code is `accessKey()` in [web/src/keys.ts](../../web/src/keys.ts). It uses W
 Each member request sends the header:
 
 ```
-Authorization: Bearer -opAqacwlYsMBtzqm8OLNy6fM6xa3MBHIPav8AuUxBI
+Authorization: Bearer Clx0HDsNxI9tw1pPCflgfRPMAXYlHu0eFrQIEPIe2u8
 ```
 
 The server runs:
@@ -84,7 +84,7 @@ An outside system, for example a form tool, gets two values from a member:
 add_key  = "vlt_" + base64url(24 random bytes)          (the server makes it)
          = vlt_…
 add_hash = hex( SHA-256(add_key) )
-         = 2e8700659d1ccec37997aca0d436d936a7274f693fe939e50fe13eeadfb78974       ← the server keeps only this
+         = 50bf6bacb077ffe8e12fee9a13b21c1a289c5b81af5907446484cf4998d445ec       ← the server keeps only this
 ```
 
 The server shows the add key one time. A box has zero or one add key. **Replace add key** makes a new one, and the old one stops working. **Turn off** deletes the hash.

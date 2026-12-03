@@ -2,7 +2,8 @@
 // real Postgres (Neon on Vercel, via `pg`) and on PGlite (local dev + tests,
 // Postgres compiled to WASM, no install needed).
 //
-// Every column that holds something private holds an age file (BYTEA). The
+// Every column that holds something private holds an age file (BYTEA), locked
+// with age's post-quantum hybrid (ML-KEM-768 + X25519) recipient type. The
 // server can't open any of them: it never sees a passkey PRF output or an age
 // identity. It sees the access key on each request, but only stores its hash.
 
@@ -39,10 +40,11 @@ export function params(values: unknown[]): unknown[] {
 export const SCHEMA = `
 CREATE TABLE IF NOT EXISTS boxes (
   id          TEXT PRIMARY KEY,       -- also the user ID of every passkey for this box
-  public_key  TEXT NOT NULL,          -- age1... anybody can lock data to it
+  public_key  TEXT NOT NULL,          -- age1pq1... anybody can lock data to it
   name_locked BYTEA NOT NULL,         -- age file: the box name
   access_hash TEXT NOT NULL,          -- SHA-256 of the access key (derived from the box private key)
   add_hash    TEXT,                   -- SHA-256 of the add key for outside systems, if one exists
+  old_key_locked BYTEA,               -- age file: the old X25519 box key, only while an upgrade to PQ is unfinished
   created_at  BIGINT NOT NULL
 );
 
@@ -105,7 +107,13 @@ BEGIN
 END $$;
 `;
 
+// Boxes made before post-quantum keys: their rows stay as they are until a
+// member opens the box, and the browser upgrades it (web/src/vault.ts upgradeBox).
+export const UPGRADE_TO_PQ = `
+ALTER TABLE boxes ADD COLUMN IF NOT EXISTS old_key_locked BYTEA;
+`;
+
 /** Creates the tables if needed. The advisory lock stops two cold starts racing. */
 export async function migrate(db: Db): Promise<void> {
-  await db.exec(`BEGIN; SELECT pg_advisory_xact_lock(727269); ${SCHEMA} ${UPGRADE_FROM_V1} COMMIT;`);
+  await db.exec(`BEGIN; SELECT pg_advisory_xact_lock(727269); ${SCHEMA} ${UPGRADE_FROM_V1} ${UPGRADE_TO_PQ} COMMIT;`);
 }

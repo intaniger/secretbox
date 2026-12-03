@@ -346,12 +346,22 @@ function openButton(label: string, test: string) {
   const btn = h("button", { class: "primary block", "data-test": test }, icon("key"), label);
   btn.onclick = () =>
     act(btn, "Waiting for your passkey…", async () => {
-      const boxId = await vault.openWithPasskey();
+      const { boxId, removed } = await vault.openWithPasskey();
       say(null);
       if (pathBoxId() === boxId) await render(); // stay on this tab of the box
       else go(`/box/${boxId}`);
+      if (removed) return upgradedMessage(removed);
     });
   return btn;
+}
+
+/** After vault.upgradeBox: what changed, and who needs a new link. */
+function upgradedMessage(removed: vault.Person[]): string {
+  const names = removed.map((p) => p.name || "the box creator");
+  const list = names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+  return "This box now uses post-quantum encryption." +
+    (names.length ? ` ${cap(list)} ${names.length === 1 ? "needs" : "need"} a new link: select Share.` : "") +
+    " Apps that add items need the new public key from the Integration tab.";
 }
 
 // ---------------------------------------------------------------------------
@@ -595,8 +605,8 @@ function integrationTab({ d, refresh }: BoxCtx): Child[] {
     out.replaceChildren(
       h("p", { class: "small" }, h("strong", {}, "Copy the add key now. "), "It won't be shown again."),
       h("pre", { "data-test": "token" }, addKey),
-      h("p", { class: "small muted" }, "For developers, an example with the age command-line tool:"),
-      h("pre", {}, cmd),
+      h("p", { class: "small muted" }, "For developers, an example with the age command-line tool (v1.3.0 or later):"),
+      h("pre", { class: "long" }, cmd),
     );
   });
   const offBtn = d.hasAddKey && h("button", { class: "link danger" }, "Turn off");
@@ -610,7 +620,7 @@ function integrationTab({ d, refresh }: BoxCtx): Child[] {
       h("h2", {}, "Let another app add items"),
       h("p", { class: "muted small" }, "A form or another app can put items in this box. It needs the public key and an add key below. It can add items, but it can't read anything."),
       h("div", { class: "label" }, "Public key (safe to share)"),
-      h("pre", { "data-test": "box-recipient" }, d.publicKey),
+      h("pre", { class: "long", "data-test": "box-recipient" }, d.publicKey),
       h("div", { class: "buttons" }, copyButton(d.publicKey, "Copy public key", {}, false)),
       h("div", { class: "label spaced" }, "Add key (keep it secret)"),
       h("p", { class: "small" }, d.hasAddKey ? "On. An app with the add key can add items." : "Off. No app can add items yet."),
@@ -787,7 +797,15 @@ async function joinView(inviteId: string) {
 
   if (openedInvite?.inviteId !== inviteId) {
     const oneTimeKey = pendingInvite?.id === inviteId ? pendingInvite.key : "";
-    if (!oneTimeKey.startsWith("AGE-SECRET-KEY-1")) {
+    if (oneTimeKey.startsWith("AGE-SECRET-KEY-1")) {
+      // Made before Vault Box used post-quantum keys. Not opened, so not used up.
+      return card(
+        h("h1", {}, "This link is out of date"),
+        h("p", { class: "muted", "data-test": "invite-old" },
+          "It was made before Vault Box moved to post-quantum encryption. Ask the person who sent it for a new link."),
+      );
+    }
+    if (!oneTimeKey.startsWith("AGE-SECRET-KEY-PQ-1")) {
       return card(
         h("h1", {}, "Open the link from your message"),
         h("p", { class: "muted", "data-test": "invite-needs-link" },

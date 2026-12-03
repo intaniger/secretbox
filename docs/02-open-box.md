@@ -69,11 +69,11 @@ flowchart TD
 
 | Step | Input | Method | Output | Goes to |
 |---|---|---|---|---|
-| O1. Use a passkey | The PRF input `secretbox passkey key v1`. No list of passkeys: the phone shows all passkeys of the site. | WebAuthn `navigator.credentials.get` with the PRF extension. Tiger selects a passkey and uses Face ID. | Credential ID `BB-I_WwmhQyoq3USEVPrvA`. User ID `nbtYKFvPJE6MnspnIVuu4Q`. PRF output `9fcc080d2bd5d392…` | O2, O3 |
-| O2. Passkey key | The PRF output (O1). | The same as step C4 in [scenario 1](01-create-box.md). | Passkey private key `AGE-SECRET-KEY-1NLXQSRFT6H…`. It is the same key as in scenario 1, because the passkey and the input are the same. | O4 |
-| O3. Get the envelope | The box ID and the credential ID (O1). | `GET /api/boxes/:id/envelopes/:credentialId`. This request needs no access key. | Tiger's envelope, 274 bytes. | O4 |
-| O4. Unlock the envelope | The envelope (O3). The passkey private key (O2). | The age recipe backwards: X25519 with the temporary public part `GiOSDxXQXStQbk9I…` gives the shared secret `37a1bb8e7b86476d…`. HKDF-SHA-256 gives the wrap key `be7f72ee0358b8ca…`. ChaCha20-Poly1305 unlocks the file key `e8098c57…`. Then the header check and the payload. | Box private key `AGE-SECRET-KEY-1Z84DDGND8U…` | O5, O7. It stays in tab memory. |
-| O5. Access key | The box private key (O4). | HMAC-SHA-256 with the text `secretbox access key v1`, as in step C6. | `-opAqacwlYsMBtzqm8OLNy6fM6xa3MBHIPav8AuUxBI`. The same value as in scenario 1. | O6 |
+| O1. Use a passkey | The PRF input `secretbox passkey key v1`. No list of passkeys: the phone shows all passkeys of the site. | WebAuthn `navigator.credentials.get` with the PRF extension. Tiger selects a passkey and uses Face ID. | Credential ID `evJp8TgEpnXykSlFN45Y5w`. User ID `VqaQgwKerVQ6Ev1yw4Mckg`. PRF output `04711bdb9c7e44f2…` | O2, O3 |
+| O2. Passkey key | The PRF output (O1). | The same as step C4 in [scenario 1](01-create-box.md). | Passkey private key `AGE-SECRET-KEY-PQ-1Q3C3HKU…`. It is the same key as in scenario 1, because the passkey and the input are the same. | O4 |
+| O3. Get the envelope | The box ID and the credential ID (O1). | `GET /api/boxes/:id/envelopes/:credentialId`. This request needs no access key. | Tiger's envelope, 1,736 bytes. | O4 |
+| O4. Unlock the envelope | The envelope (O3). The passkey private key (O2). | The age recipe backwards: ML-KEM-768 + X25519 with the encapsulated key `TAd8yU5dojyIEurF…` gives the shared secret `6bbabfc708d5529a…`. HPKE gives the key `cff21e4f53af6bc0…`. ChaCha20-Poly1305 unlocks the file key `7fbcefcf…`. Then the header check and the payload. | Box private key `AGE-SECRET-KEY-PQ-10LWAH8E…` | O5, O7. It stays in tab memory. |
+| O5. Access key | The box private key (O4). | HMAC-SHA-256 with the text `secretbox access key v1`, as in step C6. | `Clx0HDsNxI9tw1pPCflgfRPMAXYlHu0eFrQIEPIe2u8`. The same value as in scenario 1. | O6 |
 | O6. Get the box | The box ID. The access key (O5). | `GET /api/boxes/:id` with `Authorization: Bearer` and the access key. The server calculates SHA-256 of the key and looks for a box with that ID and that hash. | The box public key, the box name file, the member name files, the item labels and the open invites. | O7 |
 | O7. Check and unlock | The answer (O6). The box private key (O4). | The browser calculates the public key from the box private key. It must be the same as the box public key from the server. Then the box private key unlocks each name file and label. | "Finance 2026". The members and the items. | The screen |
 
@@ -85,7 +85,7 @@ flowchart TD
 
 ## Lock, reload and close
 
-The box private key and the access key stay in tab memory only. Where the browser has X25519 in WebCrypto, the box private key is a key object that cannot be exported: scripts can use it while the box is open, but cannot copy it. The keys go away when:
+The box private key and the access key stay in tab memory only. Only a closure inside `keys.ts` holds the box private key, so no reference leads to it. But it is no longer a key object that cannot be exported, as the old X25519 key was: browsers have no ML-KEM in WebCrypto yet, so JavaScript unlocks the files itself. A script that runs in the page can change JavaScript's built-in functions and catch the key during an unlock. See [flaw 13](08-security.md#13-an-open-box-can-be-used-by-code-in-the-tab). The keys go away when:
 
 - Tiger selects **Lock**,
 - nobody uses the tab for 5 minutes,
@@ -100,11 +100,26 @@ Lock also removes everything else that the tab got from the box: the screen, the
 
 A member can remove Tiger. Then the server deletes his envelope. At step O3, the server answers "This passkey can't open this box anymore". Tiger's passkey stays on his phone, but it opens nothing. See [flaw 2](08-security.md#2-removal-deletes-only-the-envelope).
 
+## A box made before post-quantum keys
+
+Boxes made before Vault Box used post-quantum keys have X25519 keys: `age1…` and `AGE-SECRET-KEY-1…`. The first member who opens such a box upgrades it, with no extra Face ID:
+
+| Step | What happens |
+|---|---|
+| U1. Unlock | The PRF output is the same 32 bytes as before. As an X25519 key, it unlocks the old envelope and gives the old box private key. |
+| U2. New box key | A new post-quantum box key pair, and its access key. |
+| U3. Upgrade | `POST /api/boxes/:id/upgrade`, with the **old** access key. In one transaction, the server stores the new public key and access hash, the box name locked again, and this member's envelope and name locked again to the new keys. It **removes every other member**, and deletes the open invites. It also keeps the old box private key, locked to the new public key. |
+| U4. Lock the items again | The browser unlocks each item with the old key, locks it to the new public key, and sends it with `PUT /api/boxes/:id/items/:itemId`. After the last one, the server deletes the stored old key. If the tab closes halfway, the next member who opens the box finishes this step. |
+
+**Why the other members are removed.** Their envelopes are locked to their own passkey keys. Nobody knows the post-quantum public keys of those passkeys, so nobody can make them new envelopes. The person who upgrades sees their names, and sends each one a new link with **Share**. Old invite links show "This link is out of date".
+
+**What doesn't change.** The add key stays. Outside systems need the new public key from the **Integration** tab, and age v1.3.0 or later. The server refuses files locked to the old key. Files that somebody copied before the upgrade stay locked only with X25519.
+
 ## Result
 
 | Where | What |
 |---|---|
-| Server | Nothing changes. |
+| Server | Nothing changes. (For a box made before post-quantum keys: see above.) |
 | Browser tab memory | The box private key and the access key, until the box locks. |
 
 | Action | Face ID |

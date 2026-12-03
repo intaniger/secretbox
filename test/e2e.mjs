@@ -8,12 +8,15 @@
 //   CHROME_PATH=/path/to/chrome npm test
 
 import { spawn } from "node:child_process";
+import { createHash, createHmac } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import assert from "node:assert/strict";
 import puppeteer from "puppeteer-core";
 import * as age from "age-encryption";
+import { bech32 } from "@scure/base";
+import { PGlite } from "@electric-sql/pglite";
 
 const PORT = 8790;
 const BASE = `http://localhost:${PORT}`;
@@ -59,14 +62,25 @@ const env = { ...process.env, PORT: String(PORT), DB_PATH: DB };
 const CREATE_PROMPTS = Number(process.env.CREATE_PROMPTS ?? 1);
 delete env.DATABASE_URL; // always test against a fresh local PGlite
 // E2E_SERVER=test/vercel-harness.mjs runs the same journey against the Vercel build output.
-const server = spawn(process.execPath, ["--no-warnings", process.env.E2E_SERVER ?? "server/node.ts"], {
-  env,
-  stdio: ["ignore", "pipe", "inherit"],
-});
-await new Promise((resolve, reject) => {
-  server.stdout.on("data", (d) => String(d).includes("Vault Box on") && resolve());
-  server.on("exit", (code) => reject(Error(`server exited (${code})`)));
-});
+let server;
+async function startServer() {
+  server = spawn(process.execPath, ["--no-warnings", process.env.E2E_SERVER ?? "server/node.ts"], {
+    env,
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  await new Promise((resolve, reject) => {
+    server.stdout.on("data", (d) => String(d).includes("Vault Box on") && resolve());
+    server.on("exit", (code) => reject(Error(`server exited (${code})`)));
+  });
+}
+/** Stops the server and waits, so this process can open its PGlite folder. */
+async function stopServer() {
+  if (server.exitCode !== null) return;
+  const exited = new Promise((resolve) => server.once("exit", resolve));
+  server.kill();
+  await exited;
+}
+await startServer();
 
 const browser = await puppeteer.launch({ executablePath: CHROME, headless: true, args: ["--no-sandbox"] });
 
@@ -241,10 +255,11 @@ const memberRow = (p, name) =>
     .find((li) => li.querySelector(".row-main")?.textContent.startsWith(n))?.innerText ?? null, name);
 
 /**
- * Every whole age private key (AGE-SECRET-KEY-1 + 58 bech32 characters) that is
- * a string in this page's JavaScript memory, after a full garbage collection.
- * An open box keeps its key as a non-extractable CryptoKey, and every other key
- * string must be gone once it was used. (This can't see bytes in arrays: only strings.)
+ * Every whole age private key (AGE-SECRET-KEY-PQ-1 or the old AGE-SECRET-KEY-1,
+ * + 58 bech32 characters) that is a string in this page's JavaScript memory,
+ * after a full garbage collection. An open box keeps its key only inside a
+ * closure, as bytes, and every key string must be gone once it was used.
+ * (This can't see bytes in arrays: only strings.)
  */
 async function keysInMemory(p) {
   const chunks = [];
@@ -255,7 +270,7 @@ async function keysInMemory(p) {
   await p.cdp.send("HeapProfiler.takeHeapSnapshot", { reportProgress: false });
   p.cdp.off("HeapProfiler.addHeapSnapshotChunk", onChunk);
   await p.cdp.send("HeapProfiler.disable");
-  return [...new Set(chunks.join("").match(/age-secret-key-1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{58}/gi) ?? [])];
+  return [...new Set(chunks.join("").match(/age-secret-key-(?:pq-)?1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{58}/gi) ?? [])];
 }
 
 /**
@@ -283,11 +298,137 @@ async function unlock(p) {
   await p.page.waitForSelector("[data-test=box-title]", { timeout: 20000 });
 }
 
+// --- A box from before post-quantum keys ---------------------------------------
+//
+// Made the way the old app made boxes: X25519 keys everywhere. The test makes
+// each person's passkey in their browser, reads its PRF output there, and
+// writes the old rows straight into the database while the server is stopped.
+
+const PRF_INPUT = "secretbox passkey key v1";
+const b64url = (b) => Buffer.from(b).toString("base64url");
+const classicIdentity = (bytes) => bech32.encode("AGE-SECRET-KEY-", bech32.toWords(bytes), false).toUpperCase();
+const classicLock = async (recipient, data) => {
+  const e = new age.Encrypter();
+  e.addRecipient(recipient);
+  return Buffer.from(await e.encrypt(data));
+};
+
+/** Makes a passkey for this box in the person's browser, and returns its ID and PRF output. */
+async function makeOldPasskey(p, boxId, label) {
+  await p.goto(BASE);
+  const r = await p.page.evaluate(async (boxId, label, input) => {
+    const cred = await navigator.credentials.create({
+      publicKey: {
+        rp: { id: location.hostname, name: "Vault Box" },
+        user: { id: new TextEncoder().encode(boxId), name: label, displayName: label },
+        challenge: crypto.getRandomValues(new Uint8Array(32)),
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+        authenticatorSelection: { residentKey: "required", userVerification: "required" },
+        extensions: { prf: { eval: { first: new TextEncoder().encode(input) } } },
+      },
+    });
+    const toHex = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
+    return { id: toHex(cred.rawId), prf: toHex(cred.getClientExtensionResults().prf.results.first) };
+  }, boxId, label, PRF_INPUT);
+  return { credentialId: b64url(Buffer.from(r.id, "hex")), secret: Buffer.from(r.prf, "hex") };
+}
+
+/** Writes an old X25519 box with these members (the first one made it), two items and an open invite. */
+async function seedOldBox(boxId, members) {
+  const boxKey = await age.generateX25519Identity();
+  const pub = await age.identityToRecipient(boxKey);
+  const secret = Buffer.from(bech32.fromWords(bech32.decode(boxKey.toLowerCase(), false).words));
+  const access = createHmac("sha256", secret).update("secretbox access key v1").digest("base64url");
+  const sha = (s) => createHash("sha256").update(s).digest("hex");
+  const db = new PGlite(DB);
+  const t = Date.now() - 86_400_000;
+  await db.query(
+    "INSERT INTO boxes (id, public_key, name_locked, access_hash, created_at) VALUES ($1, $2, $3, $4, $5)",
+    [boxId, pub, await classicLock(pub, "Old Box"), sha(access), t],
+  );
+  for (const [i, m] of members.entries()) {
+    const passkeyPub = await age.identityToRecipient(classicIdentity(m.secret));
+    await db.query(
+      "INSERT INTO members (box_id, credential_id, envelope, name_locked, created_at) VALUES ($1, $2, $3, $4, $5)",
+      [boxId, m.credentialId, await classicLock(passkeyPub, boxKey),
+        await classicLock(pub, JSON.stringify(i === 0 ? { name: "", invitedBy: null } : { name: m.name, invitedBy: "" })), t + i],
+    );
+  }
+  const note = "Old secret from 2025";
+  await db.query(
+    "INSERT INTO items (id, box_id, label_locked, data_locked, created_at) VALUES ($1, $2, $3, $4, $5)",
+    ["old-item-note-000001", boxId,
+      await classicLock(pub, JSON.stringify({ name: "old.txt", type: "text/plain", size: note.length, addedBy: "" })),
+      await classicLock(pub, note), t + 10],
+  );
+  await db.query(
+    "INSERT INTO items (id, box_id, label_locked, data_locked, created_at) VALUES ($1, $2, NULL, $3, $4)",
+    ["old-item-form-000002", boxId, await classicLock(pub, "Old form answer"), t + 11],
+  );
+  const oneTime = await age.generateX25519Identity();
+  const oneTimePub = await age.identityToRecipient(oneTime);
+  await db.query(
+    "INSERT INTO invites (id, box_id, invite_file, name_locked, expires_at) VALUES ($1, $2, $3, $4, $5)",
+    ["old-invite-00000001", boxId, await classicLock(oneTimePub, JSON.stringify({ boxKey, name: "Old", invitedBy: "" })),
+      await classicLock(pub, JSON.stringify({ name: "Old", invitedBy: "" })), Date.now() + 86_400_000],
+  );
+  await db.close();
+  return { inviteLink: `${BASE}/join/old-invite-00000001#${oneTime}` };
+}
+
+/** The recipient types in an age file's header (as the server reads them). */
+function stanzaTypes(file) {
+  const head = Buffer.from(file).toString("latin1");
+  const end = head.indexOf("\n--- ");
+  return head.slice(0, end).split("\n").filter((l) => l.startsWith("-> ")).map((l) => l.slice(3).split(" ")[0]);
+}
+
 // --- The journey -----------------------------------------------------------------
 
 let failed = false;
 try {
   console.log("\nVault Box end-to-end test\n");
+
+  // --- Upgrade: a box made before post-quantum keys
+  const oldBoxId = "old-box-from-2025-x25519";
+  const ann = await person("Ann");
+  const ben = await person("Ben");
+  const annKey = await makeOldPasskey(ann, oldBoxId, "Old Box");
+  const benKey = await makeOldPasskey(ben, oldBoxId, "Old Box – Ben");
+  await fetch(`${BASE}/api/boxes/${oldBoxId}/envelopes/x`); // the Vercel function makes the tables on its first request
+  await stopServer();
+  const oldBox = await seedOldBox(oldBoxId, [annKey, { ...benKey, name: "Ben" }]);
+  await startServer();
+  log("Setup: an old box with X25519 keys, 2 members, 2 items and an open invite");
+
+  await ben.goto(oldBox.inviteLink);
+  await ben.page.waitForSelector("[data-test=invite-old]");
+  assert.equal(await ben.page.$("[data-test=open-invite]"), null, "an old link must not be opened (or used up)");
+  log("An invite link from before the upgrade says it is out of date, and isn't used up");
+
+  await ann.goto(BASE);
+  const annBefore = ann.total();
+  await ann.click("[data-test=open-box]");
+  await ann.page.waitForSelector("[data-test=box-title]", { timeout: 30000 });
+  assert.equal(await ann.text("[data-test=box-title]"), "Old Box");
+  assert.equal(ann.total() - annBefore, 1, "the upgrade needs no extra passkey prompt");
+  await ann.waitText("now uses post-quantum encryption");
+  assert.match(await ann.text("#notice"), /Ben needs a new link/);
+  assert.equal(await ann.open("old.txt"), "Old secret from 2025");
+  assert.equal(await ann.open("From another app"), "Old form answer");
+  await ann.tab("people");
+  assert.equal(await ann.page.$$eval("[data-test=member]", (els) => els.length), 1, "the other members were removed");
+  assert.equal(await ann.page.$("[data-test=invites]"), null, "open invites were deleted: they hold the old key");
+  await ann.tab("integration");
+  assert.match(await ann.text("[data-test=box-recipient]"), /^age1pq1/);
+  await shot(ann, "7-upgraded.png");
+  assert.deepEqual(await keysInMemory(ann), [], "the old box key string must be gone after the upgrade");
+  log("Ann opens it (1 prompt): it is upgraded to post-quantum keys, items still open, Ben must be invited again");
+
+  await ben.goto(BASE);
+  await ben.click("[data-test=open-box]");
+  await ben.waitText("can't open this box anymore");
+  log("Ben's old passkey no longer opens the upgraded box");
 
   const tiger = await person("Tiger");
   await tiger.goto(BASE);
@@ -343,7 +484,7 @@ try {
 
   const nokLink = await createInvite(tiger, "Nok", { screenshot: "2-invite.png" });
   const spareLink = await createInvite(tiger, "Spare");
-  assert.match(nokLink, new RegExp(`^${BASE}/join/[\\w-]+#AGE-SECRET-KEY-1[0-9A-Z]+$`));
+  assert.match(nokLink, new RegExp(`^${BASE}/join/[\\w-]+#AGE-SECRET-KEY-PQ-1[0-9A-Z]+$`));
   assert.equal(tiger.total(), MAKE + 2, "each invite should ask for the passkey once: the link holds the box key");
   log("Tiger makes 2 invite links with Share, typing only a name (1 prompt each; one-time key after #)");
 
@@ -417,6 +558,7 @@ try {
   await shot(tiger, "2-connect.png");
   const addKey = (await tiger.text("[data-test=token]")).trim();
   const recipient = (await tiger.text("[data-test=box-recipient]")).trim();
+  assert.match(recipient, /^age1pq1[0-9a-z]{1900,}$/, "a box's public key is post-quantum");
   const ingest = (body, key = addKey) =>
     fetch(`${BASE}/api/ingest/${boxId}`, { method: "POST", headers: { authorization: `Bearer ${key}` }, body });
   const e = new age.Encrypter();
@@ -426,10 +568,18 @@ try {
   e2.addRecipient(recipient);
   assert.equal((await ingest(age.armor.encode(await e2.encrypt("Armored answer")))).status, 200);
   assert.equal((await ingest("not encrypted")).status, 400, "plaintext must be rejected");
+  const classicKey = await age.identityToRecipient(await age.generateX25519Identity());
+  const e3 = new age.Encrypter();
+  e3.addRecipient(classicKey);
+  assert.equal((await ingest(await e3.encrypt("classic"))).status, 400, "a file locked to an X25519 key must be rejected");
+  const e4 = new age.Encrypter();
+  e4.addRecipient(recipient);
+  e4.addRecipient(classicKey);
+  assert.equal((await ingest(await e4.encrypt("mixed"))).status, 400, "an extra X25519 recipient must be rejected too");
   assert.equal((await ingest("x", "vlt_nope")).status, 401, "a wrong add key must be rejected");
   const read = await fetch(`${BASE}/api/boxes/${boxId}`, { headers: { authorization: `Bearer ${addKey}` } });
   assert.equal(read.status, 401, "the add key must not open the box");
-  log("An outside system adds 2 files with the public key + add key; it can't read the box");
+  log("An outside system adds 2 files with the PQ public key + add key; X25519 files and the box stay closed to it");
 
   // --- Nok comes back later: a reload clears keys from memory, so she opens the box once.
   await nok.page.reload({ waitUntil: "networkidle0" });
@@ -535,7 +685,8 @@ try {
   const files = (dir) => readdirSync(dir).flatMap((f) => (statSync(join(dir, f)).isDirectory() ? files(join(dir, f)) : [join(dir, f)]));
   const raw = Buffer.concat(files(DB).map((f) => readFileSync(f))).toString("latin1");
   for (const secret of [
-    "Salary sheet", "Form answer", "Armored answer", "after Nok left", "AGE-SECRET-KEY-1", // data and private keys
+    "Salary sheet", "Form answer", "Armored answer", "after Nok left", "Old secret", // data
+    "AGE-SECRET-KEY-PQ-1", "AGE-SECRET-KEY-1", // private keys
     "Finance 2026", "HR 2027", "note.txt", "Spare", addKey, // names, labels and the add key
   ]) {
     assert.ok(!raw.includes(secret), `server storage contains "${secret}"`);
@@ -543,13 +694,38 @@ try {
   assert.ok(raw.includes("age-encryption.org/v1"), "server storage should contain age files");
   log("The database holds no plaintext, no names and no private keys");
 
+  // --- Every age file the server keeps is locked with ML-KEM-768 + X25519 only.
+  await stopServer();
+  const db = new PGlite(DB);
+  const cols = {
+    boxes: ["name_locked", "old_key_locked"],
+    members: ["envelope", "name_locked"],
+    items: ["label_locked", "data_locked"],
+    invites: ["invite_file", "name_locked"],
+  };
+  let checked = 0;
+  for (const [table, names] of Object.entries(cols)) {
+    for (const row of (await db.query(`SELECT ${names.join(", ")} FROM ${table}`)).rows) {
+      for (const col of names) {
+        if (row[col] === null) continue;
+        assert.deepEqual([...new Set(stanzaTypes(row[col]))], ["mlkem768x25519"], `${table}.${col} has a non-PQ stanza`);
+        checked++;
+      }
+    }
+  }
+  const boxes = (await db.query("SELECT public_key, old_key_locked FROM boxes")).rows;
+  assert.ok(boxes.every((b) => b.public_key.startsWith("age1pq1")), "every box has a PQ public key");
+  assert.ok(boxes.every((b) => b.old_key_locked === null), "the upgrade finished: no old key is kept");
+  await db.close();
+  log(`All ${checked} age files in the database are locked with mlkem768x25519 only; every public key is age1pq1`);
+
   console.log("\n  All checks passed.\n");
 } catch (err) {
   failed = true;
   console.error("\n  FAILED:", err);
 } finally {
   await browser.close();
-  server.kill();
+  server?.kill();
   rmSync(DB, { recursive: true, force: true });
   process.exit(failed ? 1 : 0);
 }

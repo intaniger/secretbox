@@ -32,7 +32,7 @@ sequenceDiagram
   participant B as Browser
   participant S as Server
   M->>B: Open the old link, Open invite
-  B->>S: POST /api/invites/crUC8B9PQQSYQ_-CBMvj7A/claim
+  B->>S: POST /api/invites/6fn36_2QiWbVVUKl0R01MA/claim
   Note over S: DELETE … WHERE id = ? AND expires_at > now: 0 rows
   S-->>B: 404 This link was already used, has expired, or was canceled
   B->>M: The message
@@ -51,9 +51,11 @@ sequenceDiagram
 
 | Step | Input | Method | Output | Goes to |
 |---|---|---|---|---|
-| R1. Read the link | The link. | The browser reads the `#` part. | One-time private key `AGE-SECRET-KEY-15ZZXCTU7YG…` | R3 |
-| R2. Claim | The invite ID `crUC8B9PQQSYQ_-CBMvj7A`. | The server first deletes all expired invites. Then it runs `DELETE FROM invites WHERE id = ? AND expires_at > ? RETURNING box_id, invite_file`. | 0 rows. HTTP 404. | R3 |
+| R1. Read the link | The link. | The browser reads the `#` part. | One-time private key `AGE-SECRET-KEY-PQ-1ZQXZY5V…` | R3 |
+| R2. Claim | The invite ID `6fn36_2QiWbVVUKl0R01MA`. | The server first deletes all expired invites. Then it runs `DELETE FROM invites WHERE id = ? AND expires_at > ? RETURNING box_id, invite_file`. | 0 rows. HTTP 404. | R3 |
 | R3. Unlock | The one-time private key (R1). No invite file. | Nothing to unlock. | Nothing. | |
+
+**A link from before post-quantum keys.** Its key starts with `AGE-SECRET-KEY-1…`, not `AGE-SECRET-KEY-PQ-1…`. The page says "This link is out of date" and doesn't claim it. The box's first upgrade deleted that invite anyway: see [2. Open a box](02-open-box.md#a-box-made-before-post-quantum-keys).
 
 ## Another person uses the link first
 

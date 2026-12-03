@@ -2,7 +2,7 @@
 
 Share confidential data with a link and Face ID. **No accounts. No emails.** The browser locks everything. The server keeps only locked files and hashes, so it cannot read names or contents.
 
-A proof of concept. Encryption is [age](https://age-encryption.org) via [Typage](https://github.com/FiloSottile/typage). The key comes from a passkey through the [WebAuthn PRF extension](https://w3c.github.io/webauthn/#prf-extension). No custom cryptography.
+A proof of concept. Encryption is [age](https://age-encryption.org) via [Typage](https://github.com/FiloSottile/typage), with **post-quantum keys everywhere** (age's hybrid ML-KEM-768 + X25519 recipients). The key comes from a passkey through the [WebAuthn PRF extension](https://w3c.github.io/webauthn/#prf-extension). No custom cryptography.
 
 ## The idea
 
@@ -28,15 +28,18 @@ A proof of concept. Encryption is [age](https://age-encryption.org) via [Typage]
 ## How it works
 
 ```
-Face ID → passkey PRF output = passkey private key   (never stored)
+Face ID → passkey PRF output = passkey private key   (never stored; a post-quantum key seed)
   └─ unlocks your envelope                           (one per member)
        └─ box private key                            (one per box)
             ├─ unlocks names, labels and items
             └─ gives the access key                  (the server keeps only its hash)
 ```
 
-- **Lock with the public key, unlock with the private key.** The box public key (`age1…`) can lock data. Only members can unlock it. Outside systems also need an add key to upload.
-- **Invite links** carry a one-time private key after `#`: `/join/{id}#AGE-SECRET-KEY-1…`. Browsers never send the `#` part to the server. A link preview does not use up the link. Only **Open invite** does.
+- **Post-quantum.** Every age file (envelopes, names, labels, items, invite files) is locked with age's `mlkem768x25519` recipient type: ML-KEM-768 and X25519 together. Data copied today stays locked against a future quantum computer. The server refuses any file with another recipient type. The rest is symmetric (ChaCha20-Poly1305, HMAC-SHA-256, the passkey PRF), which quantum computers don't break.
+- **Old boxes** (X25519 keys) are upgraded when a member first opens one. The other members are removed and need new links. See [2. Open a box](docs/02-open-box.md#a-box-made-before-post-quantum-keys).
+
+- **Lock with the public key, unlock with the private key.** The box public key (`age1pq1…`, about 2,000 characters) can lock data. Only members can unlock it. Outside systems also need an add key to upload.
+- **Invite links** carry a one-time private key after `#`: `/join/{id}#AGE-SECRET-KEY-PQ-1…`. Browsers never send the `#` part to the server. A link preview does not use up the link. Only **Open invite** does.
 
 **The full explanation**, with diagrams and real example values, is in **[docs/](docs/README.md)**. What the database keeps: [docs/07-storage.md](docs/07-storage.md).
 
@@ -71,10 +74,10 @@ Items are limited to 4 MB (Vercel accepts request bodies up to 4.5 MB).
 
 ## Add items from a form or script
 
-A member makes an **add key** on the box's **Integration** tab. The add key can only add. It cannot read, list or delete. **Turn off** removes it.
+A member makes an **add key** on the box's **Integration** tab. The add key can only add. It cannot read, list or delete. **Turn off** removes it. You need [age](https://github.com/FiloSottile/age) v1.3.0 or later, for post-quantum `age1pq1…` keys. Lock to the box key only: the server refuses a file with any other recipient.
 
 ```sh
-age -r age1…box-public-key… answer.txt \
+age -r age1pq1…box-public-key… answer.txt \
   | curl --data-binary @- -H "Authorization: Bearer vlt_…" \
       "https://your-domain/api/ingest/BOX_ID"
 ```

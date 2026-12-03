@@ -6,6 +6,9 @@
 // the box's ACCESS KEY: the browser derives it from the private key, and the
 // server only stores its SHA-256 hash. Passkeys never talk to the server: the
 // browser uses them only to unlock an envelope that holds the box private key.
+//
+// Every age file the server accepts must be locked only with age's
+// post-quantum hybrid recipient type (mlkem768x25519): see pqOnly.
 
 import { createHash, randomBytes } from "node:crypto";
 import { Hono, type Context } from "hono";
@@ -27,7 +30,45 @@ const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 const toB64 = (u: Uint8Array | null | undefined) => (u ? Buffer.from(u).toString("base64") : null);
 const isAgeFile = (u: Uint8Array) =>
   Buffer.from(u.subarray(0, 21)).toString("latin1") === "age-encryption.org/v1";
-const isRecipient = (s: unknown): s is string => typeof s === "string" && /^age1[0-9a-z]{20,}$/.test(s);
+
+/** A post-quantum public key: age1pq1... (ML-KEM-768 + X25519), about 2,000 characters. */
+function isRecipient(s: unknown): s is string {
+  if (typeof s !== "string" || !/^age1pq1[02-9ac-hj-np-z]{1900,2000}$/.test(s)) return false;
+  try {
+    new age.Encrypter().addRecipient(s); // parses it, and checks its length
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** How every age file this server stores begins: its first stanza is post-quantum. */
+const PQ_START = Buffer.from("age-encryption.org/v1\n-> mlkem768x25519 ", "latin1");
+/** SQL: true if this age file column starts like a file from before the PQ upgrade. */
+const classic = (col: string) => `COALESCE(substring(${col} from 1 for ${PQ_START.length}) <> ?, false)`;
+
+/**
+ * The recipient types in an age file's header: one "-> type ..." line each,
+ * up to the "--- " MAC line. Header lines are text; body lines are base64, so
+ * none of them starts with "-".
+ */
+function stanzaTypes(file: Uint8Array): string[] | null {
+  const head = Buffer.from(file.subarray(0, 64 * 1024)).toString("latin1");
+  const end = head.indexOf("\n--- ");
+  if (end < 0) return null;
+  return head.slice(0, end).split("\n").filter((l) => l.startsWith("-> ")).map((l) => l.slice(3).split(" ")[0]);
+}
+
+/** Only files that a quantum computer can't open: every stanza is mlkem768x25519. */
+function pqOnly(file: Uint8Array, field: string): Uint8Array {
+  const types = stanzaTypes(file);
+  if (!types?.length) bad(`${field} is not a valid age file`);
+  if (types!.some((t) => t !== "mlkem768x25519")) {
+    bad(`${field} must be locked to the box's post-quantum public key (age1pq1...) only. ` +
+      `Found: ${[...new Set(types)].join(", ")}. Use age v1.3.0 or later, and copy the public key again from the Integration tab.`);
+  }
+  return file;
+}
 /** Box IDs and passkey credential IDs are base64url. */
 const isId = (s: unknown, max = 64): s is string =>
   typeof s === "string" && s.length >= 16 && s.length <= max && /^[\w-]+$/.test(s);
@@ -41,7 +82,7 @@ function ageFile(s: unknown, field: string): Uint8Array {
   if (typeof s !== "string" || s.length === 0) bad(`${field} is required`);
   const buf = new Uint8Array(Buffer.from(s as string, "base64"));
   if (!isAgeFile(buf)) bad(`${field} is not an age file`);
-  return buf;
+  return pqOnly(buf, field);
 }
 
 /** Accepts binary age files and ASCII-armored ones (`age -a`), and stores binary. */
@@ -54,7 +95,7 @@ function ageBody(bytes: Uint8Array, field: string): Uint8Array {
     }
   }
   if (!isAgeFile(bytes)) bad(`${field} must be an age file. The server never accepts plaintext.`);
-  return bytes;
+  return pqOnly(bytes, field);
 }
 
 const bearer = (c: Context) => c.req.header("authorization")?.match(/^Bearer\s+(\S+)$/i)?.[1] ?? "";
@@ -86,6 +127,12 @@ export function createApp(db: Db): Hono {
     maxSize: MAX_ITEM_BYTES,
     onError: (c) => c.json({ error: `Too large. The limit is ${MAX_ITEM_BYTES / 1024 / 1024} MB.` }, 413),
   });
+  // Locking an old item again adds a post-quantum stanza (about 1.5 KB) to each
+  // of its two files, so an item that fit before must still fit (under Vercel's 4.5 MB).
+  const relockLimit = bodyLimit({
+    maxSize: MAX_ITEM_BYTES + 64 * 1024,
+    onError: (c) => c.json({ error: "Too large." }, 413),
+  });
 
   // --- Boxes ----------------------------------------------------------------------------
 
@@ -96,7 +143,7 @@ export function createApp(db: Db): Hono {
     if (!access) bad("Send the box's access key", 401);
     const { id, publicKey, nameLocked, member: m } = await c.req.json();
     if (!isId(id)) bad("id must be 16 to 64 base64url characters");
-    if (!isRecipient(publicKey)) bad("publicKey must be an age1... public key");
+    if (!isRecipient(publicKey)) bad("publicKey must be a post-quantum age1pq1... public key");
     const name = ageFile(nameLocked, "nameLocked");
     if (!isId(m?.credentialId, 1400)) bad("member.credentialId is required");
     const envelope = ageFile(m.envelope, "member.envelope");
@@ -129,12 +176,16 @@ export function createApp(db: Db): Hono {
   app.get("/api/boxes/:id", async (c) => {
     const boxId = await member(c);
     const [box, members, items, invites] = await Promise.all([
-      db.one("SELECT public_key, name_locked, add_hash IS NOT NULL AS has_add_key FROM boxes WHERE id = ?", boxId),
+      db.one(
+        "SELECT public_key, name_locked, old_key_locked, add_hash IS NOT NULL AS has_add_key FROM boxes WHERE id = ?",
+        boxId,
+      ),
       db.all("SELECT credential_id, name_locked, created_at FROM members WHERE box_id = ? ORDER BY created_at", boxId),
       db.all(
-        `SELECT id, label_locked, octet_length(data_locked) AS size, created_at
+        `SELECT id, label_locked, octet_length(data_locked) AS size, created_at,
+                ${classic("data_locked")} OR ${classic("label_locked")} AS classic
          FROM items WHERE box_id = ? ORDER BY created_at DESC`,
-        boxId,
+        PQ_START, PQ_START, boxId,
       ),
       db.all("SELECT id, name_locked, expires_at FROM invites WHERE box_id = ? AND expires_at > ? ORDER BY expires_at", boxId, now()),
     ]);
@@ -143,10 +194,82 @@ export function createApp(db: Db): Hono {
       publicKey: box!.public_key,
       nameLocked: toB64(box!.name_locked),
       hasAddKey: box!.has_add_key,
+      oldKeyLocked: toB64(box!.old_key_locked),
       members: members.map((m) => ({ credentialId: m.credential_id, nameLocked: toB64(m.name_locked), createdAt: m.created_at })),
-      items: items.map((i) => ({ id: i.id, labelLocked: toB64(i.label_locked), size: i.size, createdAt: i.created_at })),
+      items: items.map((i) => ({
+        id: i.id, labelLocked: toB64(i.label_locked), size: i.size, createdAt: i.created_at, classic: i.classic,
+      })),
       invites: invites.map((i) => ({ id: i.id, nameLocked: toB64(i.name_locked), expiresAt: i.expires_at })),
     });
+  });
+
+  // --- Upgrade to post-quantum keys ---------------------------------------------------
+  //
+  // A box made before PQ keys is upgraded by the first member who opens it
+  // (web/src/vault.ts upgradeBox). It is authorized with the OLD access key,
+  // and in one transaction: new public key, access key and box name; this
+  // member's envelope and name locked again; every other member removed (their
+  // passkeys' PQ public keys are unknown, so they need new links); open invites
+  // deleted (they hold the old key); the old key kept, locked to the new one,
+  // until every item is locked again (PUT /items/:itemId).
+
+  /** The old key is needed only while some item is still locked to it. */
+  const dropOldKeyIfDone = (q: Pick<Db, "run">, boxId: string) =>
+    q.run(
+      `UPDATE boxes SET old_key_locked = NULL WHERE id = ? AND old_key_locked IS NOT NULL AND NOT EXISTS (
+         SELECT 1 FROM items WHERE box_id = ? AND (${classic("data_locked")} OR ${classic("label_locked")}))`,
+      boxId, boxId, PQ_START, PQ_START,
+    );
+
+  app.post("/api/boxes/:id/upgrade", async (c) => {
+    const boxId = await member(c);
+    const { publicKey, access, nameLocked, member: m, oldKeyLocked } = await c.req.json();
+    if (!isRecipient(publicKey)) bad("publicKey must be a post-quantum age1pq1... public key");
+    if (typeof access !== "string" || access.length < 32) bad("access is required");
+    if (!isId(m?.credentialId, 1400)) bad("member.credentialId is required");
+    const name = ageFile(nameLocked, "nameLocked");
+    const envelope = ageFile(m.envelope, "member.envelope");
+    const memberName = ageFile(m.nameLocked, "member.nameLocked");
+    const oldKey = ageFile(oldKeyLocked, "oldKeyLocked");
+    await db.tx(async (q) => {
+      const n = await q.run(
+        `UPDATE boxes SET public_key = ?, access_hash = ?, name_locked = ?, old_key_locked = ?
+         WHERE id = ? AND access_hash = ? AND public_key NOT LIKE 'age1pq1%'`,
+        publicKey, sha256(access), name, oldKey, boxId, sha256(bearer(c)),
+      );
+      if (n !== 1) bad("Another member just upgraded this box. Ask them for a new link.", 409);
+      const me = await q.run(
+        "UPDATE members SET envelope = ?, name_locked = ? WHERE box_id = ? AND credential_id = ?",
+        envelope, memberName, boxId, m.credentialId,
+      );
+      if (me !== 1) bad("Not a member", 404);
+      await q.run("DELETE FROM members WHERE box_id = ? AND credential_id <> ?", boxId, m.credentialId);
+      await q.run("DELETE FROM invites WHERE box_id = ?", boxId);
+      await dropOldKeyIfDone(q, boxId);
+    });
+    return c.json({ ok: true });
+  });
+
+  // Replaces an item that is still locked to the old key, after an upgrade.
+  // Multipart like POST /items: "data", and "label" if the item had one.
+  app.put("/api/boxes/:id/items/:itemId", relockLimit, async (c) => {
+    const boxId = await member(c);
+    const body = await c.req.parseBody();
+    const bytes = async (v: unknown, field: string) => ageBody(new Uint8Array(await (v as File).arrayBuffer()), field);
+    if (!(body.data instanceof File)) bad("data is required");
+    const data = await bytes(body.data, "data");
+    const label = body.label instanceof File ? await bytes(body.label, "label") : null;
+    await db.tx(async (q) => {
+      const n = await q.run(
+        `UPDATE items SET data_locked = ?, label_locked = ?
+         WHERE id = ? AND box_id = ? AND (${classic("data_locked")} OR ${classic("label_locked")})
+           AND (label_locked IS NULL) = ?`,
+        data, label, c.req.param("itemId"), boxId, PQ_START, PQ_START, label === null,
+      );
+      if (n !== 1) bad("No such item locked to the old key", 404);
+      await dropOldKeyIfDone(q, boxId);
+    });
+    return c.json({ ok: true });
   });
 
   // --- Members ----------------------------------------------------------------------------

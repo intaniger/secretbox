@@ -5,8 +5,10 @@
 // tells the app which box to open.
 //
 // The PRF extension gives 32 secret bytes that only this passkey can make, for
-// a fixed input. Those bytes are used directly as an age X25519 private key:
-// the PASSKEY KEY. The browser hashes the input first:
+// a fixed input. Those bytes are used directly as the seed of an age
+// post-quantum (ML-KEM-768 + X25519) private key: the PASSKEY KEY. Envelopes
+// made before the PQ upgrade were locked to the same bytes as an X25519 key, so
+// those still open once (keys.PasskeyKey.classicIdentity). The browser hashes the input first:
 //   SHA-256("WebAuthn PRF" || 0x00 || "secretbox passkey key v1")
 // and the authenticator computes HMAC-SHA-256(credential secret, that hash).
 
@@ -18,7 +20,7 @@ const PRF_INPUT = new TextEncoder().encode("secretbox passkey key v1");
 const prfRequest = { prf: { eval: { first: PRF_INPUT } } } as AuthenticationExtensionsClientInputs;
 const challenge = () => crypto.getRandomValues(new Uint8Array(32)); // nobody checks it: no server login
 
-export type Passkey = { credentialId: string; boxId: string; key: keys.KeyPair };
+export type Passkey = { credentialId: string; boxId: string; key: keys.PasskeyKey };
 
 const NO_PRF =
   "This passkey can't encrypt data. Save it in Apple Passwords or Google Password Manager, or use a recent security key.";
@@ -58,7 +60,7 @@ export async function createPasskey(boxId: string, label: string): Promise<Passk
 }
 
 /** The passkey key from the PRF output. Then the output bytes are zeroed: they are a private key. */
-async function keyPairOnce(secret: Uint8Array): Promise<keys.KeyPair> {
+async function keyPairOnce(secret: Uint8Array): Promise<keys.PasskeyKey> {
   try {
     return await keys.keyPairFromSecret(secret);
   } finally {

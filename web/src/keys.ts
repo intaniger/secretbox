@@ -1,28 +1,42 @@
 // All cryptography lives here: a thin layer over age (Typage) and WebCrypto.
 // passkey.ts turns a passkey into the passkey key.
 //
+// Every age key is post-quantum: age's hybrid ML-KEM-768 + X25519 recipient
+// type (mlkem768x25519). An attacker must break both to open a file, so data
+// stored today stays safe against a future quantum computer.
+//
 //   Passkey (Face ID + PRF)
-//     │  its PRF output is the PASSKEY KEY   (age X25519 private key)
-//     │  which unlocks the ENVELOPE          (age file, X25519 stanza)
-//   Box key — one per box                    (age X25519)
+//     │  its PRF output is the PASSKEY KEY   (age hybrid private key: a 32-byte seed)
+//     │  which unlocks the ENVELOPE          (age file, mlkem768x25519 stanza)
+//   Box key — one per box                    (age hybrid, age1pq1...)
 //     │  unlocks names, labels and data      (age files)
 //     │  and gives the ACCESS KEY            (HMAC-SHA-256; the server checks its hash)
 //
 // Private keys exist only in this tab's memory. The server only ever receives
-// age files, age1... public keys and the access key. An open box keeps its
-// private key as a non-extractable CryptoKey (see holdBoxKey): scripts can use
-// it while the box is open, but can't read it out and keep it.
+// age files, age1pq1... public keys and the access key. An open box keeps its
+// private key inside a closure (see holdBoxKey): scripts can use it while the
+// box is open, but no reference to it leads to the key.
+//
+// Boxes made before this change have X25519 keys (AGE-SECRET-KEY-1...). They
+// open one last time, and vault.ts upgrades them (see upgradeBox).
 
 import * as age from "age-encryption";
 import { bech32 } from "@scure/base";
 
 export type KeyPair = { identity: string; recipient: string };
 
-/** A private key that unlocks age files: an AGE-SECRET-KEY-1... string or an X25519 CryptoKey. */
-export type Identity = string | CryptoKey;
+/** The PQ key pair and, from the same 32 bytes, the X25519 key that old (pre-PQ) envelopes are locked to. */
+export type PasskeyKey = KeyPair & { classicIdentity: string };
 
-/** An open box, as the tab keeps it. `key` is a CryptoKey where the browser allows it. */
-export type HeldBoxKey = { key: Identity; publicKey: string; access: string };
+/** An open box, as the tab keeps it. `unlock` is the only way to use its private key. */
+export type HeldBoxKey = {
+  unlock: { (file: Uint8Array): Promise<Uint8Array>; (file: Uint8Array, as: "text"): Promise<string> };
+  publicKey: string;
+  access: string;
+};
+
+const PQ_PREFIX = "AGE-SECRET-KEY-PQ-";
+const CLASSIC_PREFIX = "AGE-SECRET-KEY-";
 
 /**
  * JavaScript keeps the last string that any regex matched (the old RegExp.$_)
@@ -40,32 +54,42 @@ async function scrubbed<T>(work: Promise<T>): Promise<T> {
   }
 }
 
-/** A new X25519 age key pair. (Use generateHybridIdentity for post-quantum.) */
+/** A new post-quantum age key pair (ML-KEM-768 + X25519). */
 export async function newKeyPair(): Promise<KeyPair> {
-  const identity = await age.generateX25519Identity();
-  return { identity, recipient: await scrubbed(age.identityToRecipient(identity)) };
+  const identity = await age.generateHybridIdentity();
+  return { identity, recipient: await publicKeyOf(identity) };
 }
 
-/** The age key pair whose private key is exactly these 32 bytes (a PRF output). */
-export async function keyPairFromSecret(secret: Uint8Array): Promise<KeyPair> {
+/**
+ * The passkey key whose seed is exactly these 32 bytes (a PRF output). The
+ * same bytes as an X25519 key open envelopes made before the PQ upgrade.
+ */
+export async function keyPairFromSecret(secret: Uint8Array): Promise<PasskeyKey> {
   if (secret.length !== 32) throw Error("A private key is 32 bytes");
-  const identity = bech32.encode("AGE-SECRET-KEY-", bech32.toWords(secret), false).toUpperCase();
-  return { identity, recipient: await scrubbed(age.identityToRecipient(identity)) };
+  const words = bech32.toWords(secret);
+  const identity = bech32.encode(PQ_PREFIX, words, false).toUpperCase();
+  const classicIdentity = bech32.encode(CLASSIC_PREFIX, words, false).toUpperCase();
+  return { identity, classicIdentity, recipient: await publicKeyOf(identity) };
 }
 
-export const publicKeyOf = (identity: Identity) => scrubbed(age.identityToRecipient(identity));
+export const publicKeyOf = (identity: string) => scrubbed(age.identityToRecipient(identity));
 
-/** The 32 bytes inside an AGE-SECRET-KEY-1... string. */
+/** True for an old X25519 private key (a box from before the PQ upgrade). */
+export const isClassic = (identity: string) => identity.startsWith(`${CLASSIC_PREFIX}1`);
+export const isPostQuantumKey = (identity: string) => identity.startsWith(`${PQ_PREFIX}1`);
+
+/** The 32 bytes inside an AGE-SECRET-KEY-PQ-1... (or old AGE-SECRET-KEY-1...) string. */
 function secretOf(identity: string): Uint8Array {
   const { prefix, words } = bech32.decode(identity.toLowerCase() as `${string}1${string}`, false);
-  if (prefix !== "age-secret-key-") throw Error("Not an age X25519 identity");
+  if (prefix !== PQ_PREFIX.toLowerCase() && prefix !== CLASSIC_PREFIX.toLowerCase()) throw Error("Not an age identity");
   return bech32.fromWords(words);
 }
 
 /**
  * The box's access key: HMAC-SHA-256(box private key, "secretbox access key v1").
  * Only someone with the box private key can make it. The server stores its
- * SHA-256 hash and asks for it on every member request.
+ * SHA-256 hash and asks for it on every member request. HMAC-SHA-256 with a
+ * 256-bit key is already safe against quantum computers.
  * The text is frozen: it keeps the app's old name (Secretbox), and every
  * existing box's access hash depends on it.
  * importKey copies `secret` before it returns, so the caller can zero it at once.
@@ -78,52 +102,54 @@ async function accessKeyOf(secret: Uint8Array): Promise<string> {
   return toB64url(new Uint8Array(mac));
 }
 
-/** The PKCS #8 header of a raw X25519 private key: WebCrypto imports private keys only in this form. */
-const PKCS8_X25519 = new Uint8Array([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x04, 0x22, 0x04, 0x20]);
+/** The access key of any box key, also an old one (needed once, to upgrade the box). */
+export const accessKeyFor = (identity: string) =>
+  scrubbed((async () => {
+    const secret = secretOf(identity);
+    try {
+      return await accessKeyOf(secret);
+    } finally {
+      secret.fill(0);
+    }
+  })());
 
 /**
- * Turns a box private key into what an open box keeps: the key, the public key
- * and the access key. Where the browser has X25519 in WebCrypto, the key is a
- * non-extractable CryptoKey. It unlocks files, but no script (an extension, a
- * pasted console command, a later attack on the page) can read it out to keep
- * the box after it locks. Other browsers keep the string.
+ * Turns a box private key into what an open box keeps: an unlock function, the
+ * public key and the access key. The key lives only in a Decrypter inside this
+ * closure, so no reference the page can follow leads to it. While the box is
+ * open, a script can call unlock.
+ *
+ * Weaker than before the PQ upgrade, when this was a non-extractable WebCrypto
+ * X25519 key: WebCrypto has no ML-KEM in most browsers, so the key is bytes that
+ * pure JavaScript (noble) works on. A script that runs in the page (an
+ * extension, a pasted console command) can patch built-ins such as
+ * Uint8Array.prototype.subarray before an unlock and catch the key. Auto-lock
+ * and the rest of docs/08-security.md flaw 13 still apply.
  * The caller must drop its copy of `identity`.
  */
 export const holdBoxKey = (identity: string) => scrubbed(hold(identity));
 
 async function hold(identity: string): Promise<HeldBoxKey> {
-  const secret = secretOf(identity);
-  const pkcs8 = new Uint8Array(PKCS8_X25519.length + secret.length);
-  pkcs8.set(PKCS8_X25519);
-  pkcs8.set(secret, PKCS8_X25519.length);
-  // Both imports copy the bytes before they return, so zero them right after.
-  const access = accessKeyOf(secret);
-  const cryptoKey = crypto.subtle
-    .importKey("pkcs8", pkcs8 as Uint8Array<ArrayBuffer>, { name: "X25519" }, false, ["deriveBits"])
-    .catch(() => null);
-  secret.fill(0);
-  pkcs8.fill(0);
+  if (!isPostQuantumKey(identity)) throw Error("Not a post-quantum box key");
+  const access = await accessKeyFor(identity);
   const publicKey = await age.identityToRecipient(identity);
-  let key: Identity = identity;
-  try {
-    // Also checks that deriveBits works: some engines import X25519 keys but can't use them.
-    const k = await cryptoKey;
-    if (k && (await age.identityToRecipient(k)) === publicKey) key = k;
-  } catch {
-    // No X25519 in this browser's WebCrypto: keep the string.
-  }
-  return { key, publicKey, access: await access };
+  const d = new age.Decrypter();
+  d.addIdentity(identity);
+  const unlock = ((file: Uint8Array, as?: "text") =>
+    as === "text" ? scrubbed(d.decrypt(file, "text")) : scrubbed(d.decrypt(file))) as HeldBoxKey["unlock"];
+  return { unlock, publicKey, access };
 }
 
-/** Lock data to a public age1... key. Needs no passkey. */
+/** Lock data to a public age1pq1... key. Needs no passkey. */
 export async function lockTo(recipient: string, data: string | Uint8Array): Promise<Uint8Array> {
+  if (!recipient.startsWith("age1pq1")) throw Error("Vault Box locks data only to post-quantum keys (age1pq1...)");
   const e = new age.Encrypter();
   e.addRecipient(recipient);
   return e.encrypt(data);
 }
 
-/** Unlock an age file with any of the given identities. */
-export function unlockBytes(identities: Identity[], file: Uint8Array): Promise<Uint8Array> {
+/** Unlock an age file with any of the given private key strings. */
+export function unlockBytes(identities: string[], file: Uint8Array): Promise<Uint8Array> {
   return scrubbed((async () => {
     const d = new age.Decrypter();
     for (const id of identities) d.addIdentity(id);
@@ -131,7 +157,7 @@ export function unlockBytes(identities: Identity[], file: Uint8Array): Promise<U
   })());
 }
 
-export function unlockText(identities: Identity[], file: Uint8Array): Promise<string> {
+export function unlockText(identities: string[], file: Uint8Array): Promise<string> {
   return scrubbed((async () => {
     const d = new age.Decrypter();
     for (const id of identities) d.addIdentity(id);

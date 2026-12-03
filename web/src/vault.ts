@@ -1,14 +1,14 @@
 // The user actions, built from keys.ts, passkey.ts and the API. Each function
 // notes how many passkey prompts (Face ID / fingerprint) it causes.
 
-import { api, type BoxResponse } from "./api.ts";
+import { api, ApiError, type BoxResponse } from "./api.ts";
 import * as keys from "./keys.ts";
-import { createPasskey, getPasskey } from "./passkey.ts";
+import { createPasskey, getPasskey, type Passkey } from "./passkey.ts";
 
 /**
  * The open box. Lives only in this tab's memory, until "Lock", the auto-lock
- * in main.ts, or the tab closes. `key` is a non-extractable CryptoKey where the
- * browser allows it (keys.holdBoxKey).
+ * in main.ts, or the tab closes. Its private key is reachable only through
+ * `unlock` (keys.holdBoxKey).
  */
 type Opened = { boxId: string; credentialId: string } & keys.HeldBoxKey;
 let opened: Opened | null = null;
@@ -39,8 +39,7 @@ export type Box = {
 };
 
 const lockJson = async (recipient: string, value: unknown) => keys.toB64(await keys.lockTo(recipient, JSON.stringify(value)));
-const unlockJson = async <T>(identity: keys.Identity, b64: string): Promise<T> =>
-  JSON.parse(await keys.unlockText([identity], keys.fromB64(b64)));
+const unlockJson = async <T>(o: keys.HeldBoxKey, b64: string): Promise<T> => JSON.parse(await o.unlock(keys.fromB64(b64), "text"));
 
 /**
  * The server gives the box public key, and members lock data to it. The
@@ -57,14 +56,23 @@ function must(): Opened {
   return opened;
 }
 
-/** Fetches the box and unlocks every name and label. 0 prompts. */
+/**
+ * Fetches the box and unlocks every name and label. 0 prompts. If an upgrade
+ * to post-quantum keys left items locked to the old key (the tab closed
+ * halfway), it locks them again first.
+ */
 export async function load(): Promise<Box> {
   const o = must();
-  const r = await api.get<BoxResponse>(`/api/boxes/${o.boxId}`, o.access);
+  let r = await api.get<BoxResponse>(`/api/boxes/${o.boxId}`, o.access);
   checkPublicKey(o.publicKey, r.publicKey);
+  if (r.oldKeyLocked) {
+    await relockOldItems(o, r);
+    r = await api.get<BoxResponse>(`/api/boxes/${o.boxId}`, o.access);
+    checkPublicKey(o.publicKey, r.publicKey);
+  }
   const members = await Promise.all(
     r.members.map(async (m) => ({
-      ...(await unlockJson<Person>(o.key, m.nameLocked)),
+      ...(await unlockJson<Person>(o, m.nameLocked)),
       credentialId: m.credentialId,
       createdAt: m.createdAt,
       isMe: m.credentialId === o.credentialId,
@@ -72,7 +80,7 @@ export async function load(): Promise<Box> {
   );
   return {
     id: r.id,
-    name: await keys.unlockText([o.key], keys.fromB64(r.nameLocked)),
+    name: await o.unlock(keys.fromB64(r.nameLocked), "text"),
     publicKey: r.publicKey,
     hasAddKey: r.hasAddKey,
     me: members.find((m) => m.isMe) ?? { name: "?", invitedBy: null },
@@ -80,13 +88,13 @@ export async function load(): Promise<Box> {
     items: await Promise.all(
       r.items.map(async (i) => ({
         id: i.id,
-        label: i.labelLocked ? await unlockJson<Label>(o.key, i.labelLocked) : null,
+        label: i.labelLocked ? await unlockJson<Label>(o, i.labelLocked) : null,
         size: i.size,
         createdAt: i.createdAt,
       })),
     ),
     invites: await Promise.all(
-      r.invites.map(async (i) => ({ ...(await unlockJson<Person>(o.key, i.nameLocked)), id: i.id, expiresAt: i.expiresAt })),
+      r.invites.map(async (i) => ({ ...(await unlockJson<Person>(o, i.nameLocked)), id: i.id, expiresAt: i.expiresAt })),
     ),
   };
 }
@@ -115,13 +123,91 @@ export async function createBox(boxName: string): Promise<string> {
   return boxId;
 }
 
-/** 1 prompt. The person picks a passkey; the passkey says which box it opens. */
-export async function openWithPasskey(): Promise<string> {
+/** What openWithPasskey did. `removed` is set when it upgraded an old box to post-quantum keys. */
+export type Opening = { boxId: string; removed: Person[] | null };
+
+/**
+ * 1 prompt. The person picks a passkey; the passkey says which box it opens.
+ * A box made before the post-quantum upgrade is upgraded here (upgradeBox).
+ */
+export async function openWithPasskey(): Promise<Opening> {
   const passkey = await getPasskey();
   const { envelope } = await api.get<{ envelope: string }>(`/api/boxes/${passkey.boxId}/envelopes/${passkey.credentialId}`);
-  const held = await keys.holdBoxKey(await keys.unlockText([passkey.key.identity], keys.fromB64(envelope)));
+  // Old envelopes are locked to the X25519 key from the same PRF bytes.
+  let boxKey = await keys.unlockText([passkey.key.identity, passkey.key.classicIdentity], keys.fromB64(envelope));
+  let removed: Person[] | null = null;
+  if (keys.isClassic(boxKey)) ({ boxKey, removed } = await upgradeBox(passkey, boxKey));
+  const held = await keys.holdBoxKey(boxKey);
   opened = { boxId: passkey.boxId, credentialId: passkey.credentialId, ...held };
-  return passkey.boxId;
+  return { boxId: passkey.boxId, removed };
+}
+
+/**
+ * Upgrades a box made before Vault Box used post-quantum keys. 0 more prompts.
+ *
+ * Every file in the box was locked to its old X25519 key, which a future
+ * quantum computer could break. So this makes a new post-quantum box key, and
+ * in one step on the server:
+ * - the box gets the new public key and access key, and its name locked again;
+ * - this person's envelope and name are locked again, to the new keys;
+ * - every other member is removed. Their envelopes are locked to their own
+ *   passkey keys, whose post-quantum public keys nobody knows. They need new links;
+ * - open invites are deleted: their files hold the old key;
+ * - the old box key is stored locked to the new one, until relockOldItems
+ *   has locked every item again.
+ * Outside systems need the new public key; the add key stays.
+ */
+async function upgradeBox(passkey: Passkey, oldKey: string): Promise<{ boxKey: string; removed: Person[] }> {
+  const boxId = passkey.boxId;
+  const oldAccess = await keys.accessKeyFor(oldKey);
+  const r = await api.get<BoxResponse>(`/api/boxes/${boxId}`, oldAccess);
+  checkPublicKey(await keys.publicKeyOf(oldKey), r.publicKey);
+  const unlockOld = (b64: string) => keys.unlockText([oldKey], keys.fromB64(b64));
+  const me = r.members.find((m) => m.credentialId === passkey.credentialId);
+  if (!me) throw Error("This passkey can't open this box anymore. You may have been removed, or the box was deleted.");
+  const removed = await Promise.all(
+    r.members.filter((m) => m !== me).map(async (m) => JSON.parse(await unlockOld(m.nameLocked)) as Person),
+  );
+  const next = await keys.newKeyPair();
+  await api.post(`/api/boxes/${boxId}/upgrade`, {
+    publicKey: next.recipient,
+    access: await keys.accessKeyFor(next.identity),
+    nameLocked: keys.toB64(await keys.lockTo(next.recipient, await unlockOld(r.nameLocked))),
+    member: {
+      credentialId: me.credentialId,
+      envelope: keys.toB64(await keys.lockTo(passkey.key.recipient, next.identity)),
+      nameLocked: keys.toB64(await keys.lockTo(next.recipient, await unlockOld(me.nameLocked))),
+    },
+    oldKeyLocked: keys.toB64(await keys.lockTo(next.recipient, oldKey)),
+  }, oldAccess);
+  return { boxKey: next.identity, removed };
+}
+
+/**
+ * The last step of an upgrade: every item still locked to the old key is
+ * unlocked and locked again to the box's post-quantum key. Any member can do
+ * it: the old key is stored locked to the new one. When the last item is done,
+ * the server deletes that stored old key.
+ */
+async function relockOldItems(o: Opened, r: BoxResponse): Promise<void> {
+  const oldKey = await o.unlock(keys.fromB64(r.oldKeyLocked!), "text");
+  for (const item of r.items.filter((i) => i.classic)) {
+    const file = await api.get<Uint8Array>(`/api/boxes/${o.boxId}/items/${item.id}`, o.access);
+    const form = new FormData();
+    if (item.labelLocked) {
+      const label = await keys.unlockText([oldKey], keys.fromB64(item.labelLocked));
+      form.append("label", new Blob([(await keys.lockTo(o.publicKey, label)) as Uint8Array<ArrayBuffer>]));
+    }
+    const data = await keys.unlockBytes([oldKey], file);
+    form.append("data", new Blob([(await keys.lockTo(o.publicKey, data)) as Uint8Array<ArrayBuffer>]));
+    data.fill(0);
+    try {
+      await api.put(`/api/boxes/${o.boxId}/items/${item.id}`, form, o.access);
+    } catch (err) {
+      // 404: another tab locked it again first, or a member deleted it. Both are fine.
+      if (!(err instanceof ApiError && err.status === 404)) throw err;
+    }
+  }
 }
 
 /** 0 prompts: the label and the data are locked to the box's public key. */
@@ -138,7 +224,7 @@ export async function addData(b: Box, name: string, type: string, data: Uint8Arr
 export async function openItem(itemId: string): Promise<Uint8Array> {
   const o = must();
   const file = await api.get<Uint8Array>(`/api/boxes/${o.boxId}/items/${itemId}`, o.access);
-  return keys.unlockBytes([o.key], file);
+  return o.unlock(file);
 }
 
 export const deleteItem = (itemId: string) => api.del(`/api/boxes/${must().boxId}/items/${itemId}`, must().access);
@@ -218,7 +304,7 @@ export async function openInvite(inviteId: string, oneTimeIdentity: string): Pro
   return {
     inviteId,
     boxId: claim.boxId,
-    boxName: await keys.unlockText([held.key], keys.fromB64(r.nameLocked)),
+    boxName: await held.unlock(keys.fromB64(r.nameLocked), "text"),
     boxKey: contents.boxKey,
     held,
     name: contents.name,

@@ -58,6 +58,8 @@ pre {
   word-break: break-all;
   font-size: 0.85rem;
 }
+/* A post-quantum public key or an ingest command is about 2,000 characters: scroll inside. */
+pre.long { max-height: 9.5em; overflow-y: auto; }
 
 .icon {
   width: 18px; height: 18px; flex: none;

@@ -31,6 +31,7 @@ async function call<T>(method: string, path: string, key?: string, body?: unknow
 export const api = {
   get: <T>(path: string, key?: string) => call<T>("GET", path, key),
   post: <T>(path: string, body: unknown, key?: string) => call<T>("POST", path, key, body),
+  put: <T>(path: string, body: unknown, key: string) => call<T>("PUT", path, key, body),
   del: <T>(path: string, key: string) => call<T>("DELETE", path, key),
 };
 
@@ -41,8 +42,13 @@ export type BoxResponse = {
   publicKey: string;
   nameLocked: string;
   hasAddKey: boolean;
+  /**
+   * Only during an upgrade to post-quantum keys: the old X25519 box key, locked
+   * to the new box key, while some items are still locked to it (`classic`).
+   */
+  oldKeyLocked: string | null;
   members: { credentialId: string; nameLocked: string; createdAt: number }[];
   /** `labelLocked` is null for data from an outside system. `size` is the locked size. */
-  items: { id: string; labelLocked: string | null; size: number; createdAt: number }[];
+  items: { id: string; labelLocked: string | null; size: number; createdAt: number; classic: boolean }[];
   invites: { id: string; nameLocked: string; expiresAt: number }[];
 };

@@ -1,8 +1,11 @@
 // Generates the example values used throughout docs/.
 //
 // It builds every age file BY HAND, step by step, following the age spec
-// (https://age-encryption.org/v1), so each intermediate value (shared secret,
-// wrap key, header MAC, payload key…) can be shown. Then it checks every file
+// (https://age-encryption.org/v1) and its post-quantum recipient type
+// mlkem768x25519 (HPKE with the ML-KEM-768 + X25519 hybrid KEM), so each
+// intermediate value (shared secret, HPKE key and nonce, header MAC, payload
+// key…) can be shown. The hybrid KEM itself comes from @noble/post-quantum,
+// the library Typage uses. Then it checks every file
 // opens with the real Typage library, and that the app's own key code
 // (web/src/keys.ts) gives the same passkey key and access key.
 // If the docs described the algorithm wrongly, this script would fail.
@@ -15,9 +18,9 @@
 import { writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import * as age from "age-encryption";
-import { x25519 } from "@noble/curves/ed25519.js";
+import { MLKEM768X25519 } from "@noble/post-quantum/hybrid.js";
 import { chacha20poly1305 } from "@noble/ciphers/chacha.js";
-import { hkdf } from "@noble/hashes/hkdf.js";
+import { hkdf, extract, expand } from "@noble/hashes/hkdf.js";
 import { hmac } from "@noble/hashes/hmac.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { randomBytes } from "@noble/hashes/utils.js";
@@ -38,16 +41,16 @@ const concat = (...parts) => {
 const bech32Bytes = (s) => bech32.fromWords(bech32.decode(s.toLowerCase(), false).words);
 const sha256hex = (s) => createHash("sha256").update(s).digest("hex");
 
-const ZERO_NONCE = new Uint8Array(12);
 const PRF_INPUT = "secretbox passkey key v1";
 const ACCESS_LABEL = "secretbox access key v1";
 
 // --- Keys ----------------------------------------------------------------------
 
+/** A post-quantum age key pair. The private key is a 32-byte seed; the public key is 1,216 bytes. */
 async function keyPair() {
-  const identity = await age.generateX25519Identity();
+  const identity = await age.generateHybridIdentity();
   const recipient = await age.identityToRecipient(identity);
-  return { identity, recipient, privateHex: hex(bech32Bytes(identity)), publicHex: hex(bech32Bytes(recipient)) };
+  return { identity, recipient, privateHex: hex(bech32Bytes(identity)), publicBytes: bech32Bytes(recipient).length };
 }
 
 /** A simulated passkey for one box: its user ID is the box ID. */
@@ -55,12 +58,12 @@ function passkey(boxId, label) {
   return { credentialId: b64url(randomBytes(16)), userId: boxId, label, hiddenSecret: randomBytes(32) };
 }
 
-/** The passkey key: the PRF output for the fixed input, used as an X25519 private key. */
+/** The passkey key: the PRF output for the fixed input, used as the seed of a post-quantum private key. */
 function passkeyKey(pk) {
   const browserSalt = sha256(concat(utf8("WebAuthn PRF"), [0x00], utf8(PRF_INPUT))); // browser
   const prfOutput = hmac(sha256, pk.hiddenSecret, browserSalt); //                       authenticator (hmac-secret)
-  const identity = bech32.encode("AGE-SECRET-KEY-", bech32.toWords(prfOutput), false).toUpperCase();
-  const recipient = bech32.encode("age", bech32.toWords(x25519.getPublicKey(prfOutput)), false);
+  const identity = bech32.encode("AGE-SECRET-KEY-PQ-", bech32.toWords(prfOutput), false).toUpperCase();
+  const recipient = bech32.encode("age1pq", bech32.toWords(MLKEM768X25519.getPublicKey(prfOutput)), false);
   return { prfInput: PRF_INPUT, browserSaltHex: hex(browserSalt), prfOutputHex: hex(prfOutput), identity, recipient };
 }
 
@@ -72,23 +75,33 @@ function accessKey(box) {
 
 // --- Stanzas (how the file key is locked) -----------------------------------------------
 
-function x25519Stanza(recipient, fileKey) {
-  const recipientPublic = bech32Bytes(recipient);
-  const ephemeralSecret = randomBytes(32);
-  const ephemeralShare = x25519.getPublicKey(ephemeralSecret);
-  const sharedSecret = x25519.getSharedSecret(ephemeralSecret, recipientPublic);
-  const salt = concat(ephemeralShare, recipientPublic);
-  const wrapKey = hkdf(sha256, sharedSecret, salt, utf8("age-encryption.org/v1/X25519"), 32);
-  const body = chacha20poly1305(wrapKey, ZERO_NONCE).encrypt(fileKey);
+// HPKE (RFC 9180) key schedule, base mode, for KEM 0x647a (ML-KEM-768 + X25519),
+// KDF HKDF-SHA-256 (0x0001) and AEAD ChaCha20-Poly1305 (0x0003).
+const HPKE_SUITE = concat(utf8("HPKE"), [0x64, 0x7a, 0x00, 0x01, 0x00, 0x03]);
+const labeledExtract = (salt, label, ikm) => extract(sha256, concat(utf8("HPKE-v1"), HPKE_SUITE, utf8(label), ikm), salt);
+const labeledExpand = (prk, label, info, n) =>
+  expand(sha256, prk, concat([n >> 8, n & 0xff], utf8("HPKE-v1"), HPKE_SUITE, utf8(label), info), n);
+
+function mlkem768x25519Stanza(recipient, fileKey) {
+  const recipientPublic = bech32Bytes(recipient); // 1,184 bytes of ML-KEM-768 + 32 bytes of X25519
+  // The hybrid KEM: one ML-KEM-768 encapsulation and one X25519 exchange, combined
+  // with SHA3-256 into one shared secret. Breaking it needs breaking both.
+  const { cipherText: encapsulated, sharedSecret } = MLKEM768X25519.encapsulate(recipientPublic);
+  const info = utf8("age-encryption.org/mlkem768x25519");
+  const ksContext = concat([0x00], labeledExtract(undefined, "psk_id_hash", new Uint8Array(0)), labeledExtract(undefined, "info_hash", info));
+  const secret = labeledExtract(sharedSecret, "secret", new Uint8Array(0));
+  const key = labeledExpand(secret, "key", ksContext, 32);
+  const nonce = labeledExpand(secret, "base_nonce", ksContext, 12);
+  const body = chacha20poly1305(key, nonce).encrypt(fileKey);
   return {
-    lines: [`-> X25519 ${b64(ephemeralShare)}`, b64(body)],
+    lines: [`-> mlkem768x25519 ${b64(encapsulated)}`, b64(body)],
     steps: {
-      recipientPublicHex: hex(recipientPublic),
-      ephemeralSecretHex: hex(ephemeralSecret),
-      ephemeralShareB64: b64(ephemeralShare),
+      recipientPublicBytes: recipientPublic.length,
+      encapsulatedBytes: encapsulated.length,
+      encapsulatedB64: b64(encapsulated),
       sharedSecretHex: hex(sharedSecret),
-      hkdfSaltHex: hex(salt),
-      wrapKeyHex: hex(wrapKey),
+      hpkeKeyHex: hex(key),
+      hpkeNonceHex: hex(nonce),
       bodyB64: b64(body),
     },
   };
@@ -128,7 +141,7 @@ function ageFile(stanza, fileKey, plaintext) {
 
 const lockTo = (recipient, text) => {
   const fileKey = randomBytes(16);
-  return ageFile(x25519Stanza(recipient, fileKey), fileKey, utf8(text));
+  return ageFile(mlkem768x25519Stanza(recipient, fileKey), fileKey, utf8(text));
 };
 // --- Verify with the real library -----------------------------------------------------------
 

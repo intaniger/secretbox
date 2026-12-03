@@ -71,26 +71,26 @@ flowchart TD
 
 | Step | Input | Method | Output | Goes to |
 |---|---|---|---|---|
-| C1. Box key pair | Random bytes. | X25519 key generation (`age.generateX25519Identity`). | Box private key `AGE-SECRET-KEY-1Z84DDGND8U…`. Box public key `age13aa297n0wgzsleu3…` | C5, C6, C7, C8 |
-| C2. Box ID | Random bytes. | 16 random bytes, in base64url. | `nbtYKFvPJE6MnspnIVuu4Q` | C3, C8 |
-| C3. Make the passkey | The box ID (C2) as the user ID. The label "Finance 2026". The PRF input `secretbox passkey key v1`. | WebAuthn `navigator.credentials.create` with the PRF extension. Tiger confirms with Face ID. | Credential ID `BB-I_WwmhQyoq3USEVPrvA`. PRF output `9fcc080d2bd5d392…` | C4, C8 |
-| C4. Passkey key pair | The PRF output (C3), 32 bytes. | The 32 bytes are the X25519 private key. Bech32 writes it as text. X25519 calculates the public key. | Private key `AGE-SECRET-KEY-1NLXQSRFT6H…`. Public key `age18wcj2lnje95fkz4c…` | C5. The private key stays in tab memory. |
-| C5. Envelope | The box private key (C1). The passkey public key (C4). | The age recipe with an X25519 stanza: file key `e8098c57…`, temporary public part `GiOSDxXQXStQbk9I…`, shared secret `37a1bb8e7b86476d…`, wrap key `be7f72ee0358b8ca…`. | The envelope, 274 bytes. Its payload holds the box private key (74 characters). | C8 |
-| C6. Access key | The box private key (C1), as 32 bytes `11ead6a26d3f3858…`. | HMAC-SHA-256 with the box private key as the key, and the text `secretbox access key v1`. Then base64url. | `-opAqacwlYsMBtzqm8OLNy6fM6xa3MBHIPav8AuUxBI` | C8 |
-| C7. Name files | The text `Finance 2026`. The text `{"name":"","invitedBy":null}` (an empty name). The box public key (C1). | The age recipe with an X25519 stanza, one time for each text. | The box name file, 212 bytes. Tiger's name file, 228 bytes. | C8 |
-| C8. Send | All the outputs above. | `POST /api/boxes`. The header `Authorization: Bearer` holds the access key. | The server calculates SHA-256 of the access key: `1ee2b4af37da3c39…`. It keeps that hash, the box row and the member row. | [Scenario 2](02-open-box.md) |
+| C1. Box key pair | Random bytes. | Post-quantum key generation (`age.generateHybridIdentity`): 32 random bytes are the private key. ML-KEM-768 and X25519 calculate the public key (1,216 bytes) from them. | Box private key `AGE-SECRET-KEY-PQ-10LWAH8E…`. Box public key `age1pq1ce9sxlyg8ez50…` | C5, C6, C7, C8 |
+| C2. Box ID | Random bytes. | 16 random bytes, in base64url. | `VqaQgwKerVQ6Ev1yw4Mckg` | C3, C8 |
+| C3. Make the passkey | The box ID (C2) as the user ID. The label "Finance 2026". The PRF input `secretbox passkey key v1`. | WebAuthn `navigator.credentials.create` with the PRF extension. Tiger confirms with Face ID. | Credential ID `evJp8TgEpnXykSlFN45Y5w`. PRF output `04711bdb9c7e44f2…` | C4, C8 |
+| C4. Passkey key pair | The PRF output (C3), 32 bytes. | The 32 bytes are the post-quantum private key. Bech32 writes it as text. ML-KEM-768 and X25519 calculate the public key. | Private key `AGE-SECRET-KEY-PQ-1Q3C3HKU…`. Public key `age1pq1dtpgkj8ur7sgd…` | C5. The private key stays in tab memory. |
+| C5. Envelope | The box private key (C1). The passkey public key (C4). | The age recipe with an mlkem768x25519 stanza: file key `7fbcefcf…`, encapsulated key `TAd8yU5dojyIEurF…` (1,120 bytes), shared secret `6bbabfc708d5529a…`, HPKE key `cff21e4f53af6bc0…`. | The envelope, 1,736 bytes. Its payload holds the box private key (77 characters). | C8 |
+| C6. Access key | The box private key (C1), as 32 bytes `7fdddb9f38d5927d…`. | HMAC-SHA-256 with the box private key as the key, and the text `secretbox access key v1`. Then base64url. | `Clx0HDsNxI9tw1pPCflgfRPMAXYlHu0eFrQIEPIe2u8` | C8 |
+| C7. Name files | The text `Finance 2026`. The text `{"name":"","invitedBy":null}` (an empty name). The box public key (C1). | The age recipe with an mlkem768x25519 stanza, one time for each text. | The box name file, 1,671 bytes. Tiger's name file, 1,687 bytes. | C8 |
+| C8. Send | All the outputs above. | `POST /api/boxes`. The header `Authorization: Bearer` holds the access key. | The server calculates SHA-256 of the access key: `bf83b8b8d2ade8d1…`. It keeps that hash, the box row and the member row. | [Scenario 2](02-open-box.md) |
 
 Tiger's envelope, as the server keeps it:
 
 ```
 age-encryption.org/v1
--> X25519 GiOSDxXQXStQbk9IwxQxL95kV33YVdVLWt36uX7ToRw
-cBISyKUSsi5ezrLzCM+Aot3pZ8FI6ABIkolpPcdZPeI
---- AbJEQMVyEqSnodxoCStX0CAWDJ51An+beTsbnbBG7DM
-[106 bytes: the box private key, locked]
+-> mlkem768x25519 TAd8yU5dojyIEurFLaXUOY5fWuaaIHbHQNk44hSa…
++483C62fMHuh9yJQeP+9JAUuG+qlwwJa6LkJShyfFTA
+--- uAglXB1h5pm9Um+Ae5b5rl0osrtSNLhrs8zMQXgQQoY
+[109 bytes: the box private key, locked]
 ```
 
-The envelope does not show the passkey public key. age does not write the recipient in the file. So the server cannot know which passkey key unlocks an envelope.
+The `-> mlkem768x25519` line holds 1,494 characters (the 1,120-byte encapsulated key, in base64); it is cut short here. The envelope does not show the passkey public key. age does not write the recipient in the file. So the server cannot know which passkey key unlocks an envelope.
 
 **Two Face IDs on some devices.** Some phones and password managers give the PRF output only when a person **uses** a passkey, not when they **make** it. Then the browser asks for the new passkey one more time, right after step C3. The result is the same.
 
@@ -109,20 +109,20 @@ Later, Tiger makes the box "HR 2027". The steps are the same. Each value is new:
 
 | Value | Finance 2026 | HR 2027 |
 |---|---|---|
-| Box ID (the passkey user ID) | `nbtYKFvPJE6MnspnIVuu4Q` | `ZtyxjgXwP6m0Y13hJH1-Ow` |
+| Box ID (the passkey user ID) | `VqaQgwKerVQ6Ev1yw4Mckg` | `09fdA3rlgj5vPy_83vS-eA` |
 | Passkey label | Finance 2026 | HR 2027 |
 | PRF input | `secretbox passkey key v1` | `secretbox passkey key v1` (the same) |
-| PRF output | `9fcc080d2bd5d392…` | `1c4f3378f947bddb…` (different passkey, different output) |
-| Passkey public key | `age18wcj2lnje95fkz4c…` | `age1veh88r5ce3axg4xm…` |
-| Box public key | `age13aa297n0wgzsleu3…` | `age1wf2xenv5633sar32…` |
-| Access key | `-opAqacwlYsMBtzq…` | `ApFLUR7KiylHQXFh…` |
+| PRF output | `04711bdb9c7e44f2…` | `727ca151133fdf78…` (different passkey, different output) |
+| Passkey public key | `age1pq1dtpgkj8ur7sgd…` | `age1pq1vkr97wy6r9ucj…` |
+| Box public key | `age1pq1ce9sxlyg8ez50…` | `age1pq1d8qydn550c784…` |
+| Access key | `Clx0HDsNxI9tw1pP…` | `LwaAkIFQCJTmsj4I…` |
 
 Now Tiger's phone shows two passkeys for Vault Box:
 
 ```
 vlt.i7r.tech
-  ├─ Finance 2026    (user ID nbtYKFvPJE6MnspnIVuu4Q)
-  └─ HR 2027         (user ID ZtyxjgXwP6m0Y13hJH1-Ow)
+  ├─ Finance 2026    (user ID VqaQgwKerVQ6Ev1yw4Mckg)
+  └─ HR 2027         (user ID 09fdA3rlgj5vPy_83vS-eA)
 ```
 
 **Why one passkey for each box?**
@@ -137,7 +137,7 @@ vlt.i7r.tech
 |---|---|
 | Phone or password manager | The passkey "Finance 2026". |
 | Server | The box ID, the box public key, the box name file, the access hash. One member row: the credential ID, the envelope, Tiger's name file. |
-| Browser tab memory | The box private key and the access key, until the box locks (see [Lock, reload and close](02-open-box.md#lock-reload-and-close)). Where the browser can, the box private key is a key object that scripts cannot read. |
+| Browser tab memory | The box private key and the access key, until the box locks (see [Lock, reload and close](02-open-box.md#lock-reload-and-close)). Only a closure inside `keys.ts` holds the box private key (see [flaw 13](08-security.md#13-an-open-box-can-be-used-by-code-in-the-tab)). |
 
 | Action | Face ID |
 |---|---|
@@ -146,7 +146,7 @@ vlt.i7r.tech
 ## Technical details
 
 - [Passkey PRF: from a passkey to a passkey key (steps C3 and C4)](technical/passkey-prf.md)
-- [The X25519 stanza, step by step (steps C5 and C7)](technical/age-format.md)
+- [The mlkem768x25519 stanza, step by step (steps C5 and C7)](technical/age-format.md)
 - [The access key (step C6)](technical/passkeys-and-access-keys.md)
 - [API calls and database statements (step C8)](technical/api-and-sql.md)
 

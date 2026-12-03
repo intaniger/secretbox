@@ -66,40 +66,40 @@ flowchart TD
 
 | Step | Input | Method | Output | Goes to |
 |---|---|---|---|---|
-| I0. The box private key again | Tiger's passkey of this box, and Face ID. His envelope from the server. | WebAuthn `navigator.credentials.get` with the PRF extension, for this one passkey. Then the envelope is unlocked as in [step O4](02-open-box.md). The browser checks that the key gives the box public key. | The box private key `AGE-SECRET-KEY-1Z84DDGND8U…` | I2 |
-| I1. One-time key pair | Random bytes. | X25519 key generation. | Private key `AGE-SECRET-KEY-15ZZXCTU7YG…`. Public key `age1rudeyrnftezyrzjt…` | I3 (public key), I6 (private key) |
-| I2. Contents | The box private key (I0). The name "Nok". Tiger's name in the box, from Tiger's name file: empty. | JSON text. | `{"boxKey":"AGE-SECRET-KEY-1Z84DDGND8U…","name":"Nok","invitedBy":""}` (115 bytes) | I3 |
-| I3. Invite file | The contents (I2). The one-time public key (I1). | The age recipe with an X25519 stanza: file key `a01d2d96…`, temporary public part `oj15APQX12n1+USE…`, shared secret `369099b0e90abfc7…`, wrap key `a4b996d0ffb5cdea…`. | The invite file, 315 bytes. | I5 |
-| I4. Name file | The text `{"name":"Nok","invitedBy":""}`. The box public key. | The age recipe with an X25519 stanza. | The name file, 229 bytes. | I5 |
-| I5. Send | The invite file (I3). The name file (I4). The time limit. The access key. | `POST /api/boxes/:id/invites` | The server keeps one row. It gives back the invite ID `crUC8B9PQQSYQ_-CBMvj7A`. | I6 |
+| I0. The box private key again | Tiger's passkey of this box, and Face ID. His envelope from the server. | WebAuthn `navigator.credentials.get` with the PRF extension, for this one passkey. Then the envelope is unlocked as in [step O4](02-open-box.md). The browser checks that the key gives the box public key. | The box private key `AGE-SECRET-KEY-PQ-10LWAH8E…` | I2 |
+| I1. One-time key pair | Random bytes. | Post-quantum key generation (ML-KEM-768 + X25519), as in step C1. | Private key `AGE-SECRET-KEY-PQ-1ZQXZY5V…`. Public key `age1pq1cf520ajy37urj…` | I3 (public key), I6 (private key) |
+| I2. Contents | The box private key (I0). The name "Nok". Tiger's name in the box, from Tiger's name file: empty. | JSON text. | `{"boxKey":"AGE-SECRET-KEY-PQ-10LWAH8E…","name":"Nok","invitedBy":""}` (118 bytes) | I3 |
+| I3. Invite file | The contents (I2). The one-time public key (I1). | The age recipe with an mlkem768x25519 stanza: file key `1382d561…`, encapsulated key `GR1bpgsLK5Y/PV+h…`, shared secret `c0ce0345e35ace16…`, HPKE key `aedcd10d0fa5be51…`. | The invite file, 1,777 bytes. | I5 |
+| I4. Name file | The text `{"name":"Nok","invitedBy":""}`. The box public key. | The age recipe with an mlkem768x25519 stanza. | The name file, 1,688 bytes. | I5 |
+| I5. Send | The invite file (I3). The name file (I4). The time limit. The access key. | `POST /api/boxes/:id/invites` | The server keeps one row. It gives back the invite ID `6fn36_2QiWbVVUKl0R01MA`. | I6 |
 | I6. The link | The site address. The invite ID (I5). The one-time private key (I1). | Join them: `/join/` + ID + `#` + private key. | The link (below). | Tiger sends it to Nok. [Scenario 5](05-use-invite.md) |
 
-The link:
+The link. The one-time private key is short: it is a 32-byte seed. Only the public key is long.
 
 ```
-https://vlt.i7r.tech/join/crUC8B9PQQSYQ_-CBMvj7A#AGE-SECRET-KEY-15ZZXCTU7YGYS60DMQ8TGHEPWQUPNH8LS4G4FLDHD8VD6J286HRKSU2NV2V
+https://vlt.i7r.tech/join/6fn36_2QiWbVVUKl0R01MA#AGE-SECRET-KEY-PQ-1ZQXZY5V0SXD484JMC80QYSHNW3GVJX5KSXL78W7YVMF80DR23GTSUSRZ9A
 ```
 
 | Part of the link | What it is | Does the server get it? |
 |---|---|---|
 | `https://vlt.i7r.tech/join/` | The join page. | Yes |
-| `crUC8B9PQQSYQ_-CBMvj7A` | The invite ID. It finds the row in the database. | Yes |
+| `6fn36_2QiWbVVUKl0R01MA` | The invite ID. It finds the row in the database. | Yes |
 | `#` | The start of the "fragment". | No |
-| `AGE-SECRET-KEY-15ZZXCTU7YG…` | The one-time private key. It unlocks the invite file. | **No.** Browsers never send the part after `#`. |
+| `AGE-SECRET-KEY-PQ-1ZQXZY5V…` | The one-time private key. It unlocks the invite file. | **No.** Browsers never send the part after `#`. |
 
 The invite file, as the server keeps it:
 
 ```
 age-encryption.org/v1
--> X25519 oj15APQX12n1+USESegEZwe93LDJbK7Pm5H8gll+QDs
-dmlJPvQBuCydznNRdO5LHY6Z3KuHrfhbj4LsYshaQFA
---- 4TEAfS0ovLzGlMCFgh59Us3nzAYcNIuYciJIkAI6Jn4
-[147 bytes: the box private key and the names, locked]
+-> mlkem768x25519 GR1bpgsLK5Y/PV+hipyVw5JREh14um3LABvwxheO…
+GuYi00fnx1GLYcOMRRtIyJwzulQCugZ3nyzVdI4nuPA
+--- 7oJVMuWbVERs+dbTJj4hwei/rZyCAQyTplJwER/zXYM
+[150 bytes: the box private key and the names, locked]
 ```
 
 **Why two parts.** The server has the invite file, but not the key. The link has the key, but not the invite file. A person needs both parts to get the box private key.
 
-**Why Face ID for each link.** A link gives the box private key to the person who opens it first, and nobody can take that key back ([flaw 2](08-security.md#2-removal-deletes-only-the-envelope)). So a person who finds Tiger's box open on his phone must not make a link for themselves. Also, the open box keeps its key as a key object that scripts cannot copy. To put the key into an invite file, the browser unlocks the envelope again.
+**Why Face ID for each link.** A link gives the box private key to the person who opens it first, and nobody can take that key back ([flaw 2](08-security.md#2-removal-deletes-only-the-envelope)). So a person who finds Tiger's box open on his phone must not make a link for themselves. Also, the open box keeps its key only inside a closure, not as text. To put the key into an invite file, the browser unlocks the envelope again.
 
 **Why the browser forgets the one-time private key.** The link is the only copy. Tiger's browser shows the link one time. The browser cannot show a lost link again. Tiger then makes a new link.
 
@@ -125,7 +125,7 @@ The member selects 1 hour, 24 hours, 3 days or 7 days. The server stops the clai
 
 ## Technical details
 
-- [The X25519 stanza, step by step (step I3)](technical/age-format.md)
+- [The mlkem768x25519 stanza, step by step (step I3)](technical/age-format.md)
 - [API calls and database statements (step I5)](technical/api-and-sql.md)
 
 [← Previous](03-add-item.md) · [Next: a person uses an invite link →](05-use-invite.md)

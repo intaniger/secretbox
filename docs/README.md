@@ -21,7 +21,7 @@ The system uses pairs of keys. Think of an **open padlock** and **the key that o
 - The **public key** is the open padlock. You can give copies to anybody. Anybody can snap it shut on a box. Nobody can open the box with it.
 - The **private key** is the key. Only the person who has it can open what the padlock locked.
 
-In Vault Box, a public key starts with `age1…`. A private key starts with `AGE-SECRET-KEY-1…`.
+In Vault Box, a public key starts with `age1pq1…`. A private key starts with `AGE-SECRET-KEY-PQ-1…`. The `pq` means **post-quantum**: each key is two keys in one, ML-KEM-768 and X25519. To open a file, an attacker must break both. A future quantum computer could break X25519, but not ML-KEM-768. So data that somebody copies today stays locked.
 
 ## The words in these documents
 
@@ -31,22 +31,22 @@ Each word has one meaning in all documents.
 |---|---|---|
 | **Lock** | Encrypt. Make data that only the correct key can read. | |
 | **Unlock** | Decrypt. Get the original data back with the correct key. | |
-| **Public key** | The open padlock. It can lock. It cannot unlock. | `age13aa297n0wgzsle…` |
-| **Private key** | The key that unlocks what its public key locked. | `AGE-SECRET-KEY-1Z84DDGND8U…` |
+| **Public key** | The open padlock. It can lock. It cannot unlock. | `age1pq1ce9sxlyg8ez…` |
+| **Private key** | The key that unlocks what its public key locked. | `AGE-SECRET-KEY-PQ-10LWAH8E…` |
 | **Key pair** | A public key and its private key. | |
 | **Passkey** | A key in a phone or a password manager. You use it with Face ID or a fingerprint. It has a hidden secret that never leaves the device. | |
-| **PRF output** | 32 bytes that a passkey gives for an input, after Face ID. The same passkey and the same input always give the same output. Two passkeys give two different outputs. | `9fcc080d2bd5d392…` |
-| **Passkey key** | A key pair that comes from one passkey. The PRF output is its private key. | `age18wcj2lnje95fkz…` (public part) |
+| **PRF output** | 32 bytes that a passkey gives for an input, after Face ID. The same passkey and the same input always give the same output. Two passkeys give two different outputs. | `04711bdb9c7e44f2…` |
+| **Passkey key** | A key pair that comes from one passkey. The PRF output is its private key (the 32-byte seed of a post-quantum key). | `age1pq1dtpgkj8ur7s…` (public part) |
 | **Box key** | One key pair for each box. Each member has the box private key. | |
-| **Box ID** | A random name for a box. It is also the user ID of each passkey for that box. | `nbtYKFvPJE6MnspnIVuu4Q` |
+| **Box ID** | A random name for a box. It is also the user ID of each passkey for that box. | `VqaQgwKerVQ6Ev1yw4Mckg` |
 | **age file** | A locked file in the [age](https://age-encryption.org) format. Every locked thing in Vault Box is an age file. | |
-| **File key** | A random 16-byte key. The system makes a new one for each age file. | `181d2143f6842c5f…` |
+| **File key** | A random 16-byte key. The system makes a new one for each age file. | `a2e10f94887fc698…` |
 | **Envelope** | An age file that holds the box private key. One passkey key unlocks it. Each member has their own envelope. | |
-| **Access key** | A value that the browser calculates from the box private key. It shows the server that a request comes from a member. | `-opAqacwlYsMBtzq…` |
-| **Access hash** | The SHA-256 hash of the access key. The server keeps only this. | `1ee2b4af37da3c39…` |
+| **Access key** | A value that the browser calculates from the box private key. It shows the server that a request comes from a member. | `Clx0HDsNxI9tw1pP…` |
+| **Access hash** | The SHA-256 hash of the access key. The server keeps only this. | `bf83b8b8d2ade8d1…` |
 | **Name file** | An age file that holds a name: the box name, or a person's name and who invited them. The box public key locks it. | |
 | **Item** | One piece of data in a box, for example a note or a file. It has two age files: the **label** (name, type, size, who added it) and the **data**. | |
-| **Temporary key pair** | A key pair that age makes inside one file, to lock the file key to a public key. age forgets the private part immediately. | `AD54KjOicKeazfzd…` (public part) |
+| **Temporary key pair** | A key pair that age makes inside one file, to lock the file key to a public key. age forgets the private part immediately. | `GWQVeK/gz+yDEx3J…` (public part) |
 | **One-time key** | A key pair that the system makes for one invite link. | |
 | **Invite file** | An age file that holds the box private key and two names. The one-time private key unlocks it. | |
 | **Add key** | A secret that lets another system add items to a box. It cannot read or delete. | `vlt_…` |

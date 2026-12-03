@@ -2,7 +2,7 @@
 
 [← All documents](../README.md)
 
-This document shows how one passkey gives one **passkey key**: an age X25519 key pair. The passkey key locks and unlocks the member's envelope. Steps C3–C4 of [scenario 1](../01-create-box.md), O1–O2 of [scenario 2](../02-open-box.md) and J7–J8 of [scenario 5](../05-use-invite.md) use it.
+This document shows how one passkey gives one **passkey key**: an age post-quantum (ML-KEM-768 + X25519) key pair. The passkey key locks and unlocks the member's envelope. Steps C3–C4 of [scenario 1](../01-create-box.md), O1–O2 of [scenario 2](../02-open-box.md) and J7–J8 of [scenario 5](../05-use-invite.md) use it.
 
 The code is in [web/src/passkey.ts](../../web/src/passkey.ts).
 
@@ -46,9 +46,9 @@ Each passkey has its own hidden secret, so each passkey gives a different output
 
 | Passkey | Hidden secret (simulated) | PRF output |
 |---|---|---|
-| Finance 2026 | `48bfb2512c851f23…` | `9fcc080d2bd5d392cd3594a199b4e12f7625e0cccc907725088556a4130c3a48` |
-| HR 2027 | `fc71468c2b7427bd…` | `1c4f3378f947bddb2ff47117a90a5b15998a1ef473c423d9f6f558dfadb211d1` |
-| Finance 2026 – Nok | `af9d63585234d300…` | `eb73d4f6f9ae7b8920a3d32f7afba16dd05ed2c6a6d653bf408724d11ffdf32f` |
+| Finance 2026 | `e1b4e4dc54637415…` | `04711bdb9c7e44f24a75fa7b1d60f9e8c830fd657b16a5a1cb8c580d2e7aeeed` |
+| HR 2027 | `967a1038f7018dae…` | `727ca151133fdf78813069a0a5195cc08b42286a22e825daf53bfbd5c18ac278` |
+| Finance 2026 – Nok | `806283e0866dd5e5…` | `fe10c8727bd92dd206f1b52790ee94185b9ef3cbef688da53831b7b3008f99d7` |
 
 A real passkey never shows its hidden secret. The script [example-data.mjs](example-data.mjs) simulates it with the same formulas.
 
@@ -56,25 +56,27 @@ The same passkey and the same input always give the same output. So the browser 
 
 ## From the PRF output to the passkey key
 
-The 32 bytes of the PRF output are the X25519 private key. No other step is necessary.
+The 32 bytes of the PRF output are the seed of the post-quantum private key. No other step is necessary.
 
 ```
-passkey_private = prf_output                                   (32 bytes)
-                = 9fcc080d2bd5d392cd3594a199b4e12f7625e0cccc907725088556a4130c3a48
-as text         = Bech32("AGE-SECRET-KEY-", passkey_private), upper case
-                = AGE-SECRET-KEY-1NLXQSRFT6HFE9NF4JJSEND8P9AMZTCXVEJG8WFGGS4T2GYCV8FYQCGJU42
-passkey_public  = X25519(passkey_private, basepoint)
-as text         = age18wcj2lnje95fkz4cgc92vkrqqw6kw0tpcaudpkdtmx6l8pw6l3rqkk27c6
+passkey_private = prf_output                                   (32 bytes: the seed)
+                = 04711bdb9c7e44f24a75fa7b1d60f9e8c830fd657b16a5a1cb8c580d2e7aeeed
+as text         = Bech32("AGE-SECRET-KEY-PQ-", passkey_private), upper case
+                = AGE-SECRET-KEY-PQ-1Q3C3HKUU0EZ0YJN4LFA36C8EARYRPLT90VT2TGWT33VQ6TN6AMKSWR56FF
+passkey_public  = MLKEM768-X25519 public key of the seed       (1,216 bytes)
+as text         = age1pq1dtpgkj8ur7sgdddz7j3gytyarsygyxhxnhpzjzs93…   (1,959 characters)
 ```
 
 In the code:
 
 ```ts
-const identity = bech32.encode("AGE-SECRET-KEY-", bech32.toWords(prfOutput), false).toUpperCase();
+const identity = bech32.encode("AGE-SECRET-KEY-PQ-", bech32.toWords(prfOutput), false).toUpperCase();
 const recipient = await age.identityToRecipient(identity);
 ```
 
-**Why the output can be the key directly.** An X25519 private key can be any 32 bytes. X25519 sets a few bits itself ("clamping"). The PRF output is 32 bytes from HMAC-SHA-256, so it is uniformly random for anybody without the passkey. Vault Box uses this input for this one purpose only. The `v1` in the input lets a later version make different keys.
+**Why the output can be the key directly.** A post-quantum age private key is any 32-byte seed: SHAKE256 expands it into the ML-KEM-768 and X25519 keys. The PRF output is 32 bytes from HMAC-SHA-256, so it is uniformly random for anybody without the passkey. HMAC-SHA-256 is safe against quantum computers. The `v1` in the input lets a later version make different keys.
+
+**Boxes from before the upgrade.** Their envelopes were locked to the same 32 bytes used as an X25519 private key (`AGE-SECRET-KEY-1…`). So the browser tries both keys on an envelope. It needs the X25519 one only once, to upgrade the box. See [2. Open a box](../02-open-box.md#a-box-made-before-post-quantum-keys).
 
 ## Make a passkey (scenarios 1 and 5)
 
@@ -118,9 +120,9 @@ navigator.credentials.get({ publicKey: {
 
 | Field | Example | Use |
 |---|---|---|
-| `rawId` | `BB-I_WwmhQyoq3USEVPrvA` (base64url) | Finds the member row: `GET /api/boxes/:id/envelopes/:credentialId` |
-| `response.userHandle` | `nbtYKFvPJE6MnspnIVuu4Q` | The box ID |
-| `prf.results.first` | `9fcc080d2bd5d392…` | The passkey private key |
+| `rawId` | `evJp8TgEpnXykSlFN45Y5w` (base64url) | Finds the member row: `GET /api/boxes/:id/envelopes/:credentialId` |
+| `response.userHandle` | `VqaQgwKerVQ6Ev1yw4Mckg` | The box ID |
+| `prf.results.first` | `04711bdb9c7e44f2…` | The passkey private key |
 
 So one Face ID gives the box, the passkey and the key. The browser needs no list of boxes.
 
@@ -130,7 +132,7 @@ The first version of Vault Box used Typage's passkey support: a `fido2prf` stanz
 
 Without accounts, the browser does not know the box before the person selects a passkey. With the `fido2prf` stanza, it would need two Face IDs: one to find the passkey, and one for the PRF output. Or each device would need a list of passkeys.
 
-A fixed input gives one key for each passkey. One Face ID is then enough. The cost: the envelope now uses an X25519 stanza, like the other files. See [flaw 7](../08-security.md#7-x25519-is-not-safe-against-future-quantum-computers).
+A fixed input gives one key for each passkey. One Face ID is then enough. The envelope uses an `mlkem768x25519` stanza, like the other files. See [flaw 7](../08-security.md#7-quantum-computers-files-copied-before-the-upgrade).
 
 ## Support
 

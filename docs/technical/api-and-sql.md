@@ -10,11 +10,15 @@ All private values travel as age files: base64 in JSON, or binary. The server ch
 
 ## Calls
 
+Every age file in a body must have only `mlkem768x25519` stanzas (post-quantum), or the server answers HTTP 400. Every public key must be `age1pq1…`.
+
 | Call | Who | Body → answer | Scenario |
 |---|---|---|---|
 | `POST /api/boxes` | Anybody, with a new access key | `{id, publicKey, nameLocked, member: {credentialId, envelope, nameLocked}}` → `{id}` | [1](../01-create-box.md) |
 | `GET /api/boxes/:id/envelopes/:credentialId` | Anybody | → `{envelope}` | [2](../02-open-box.md) |
-| `GET /api/boxes/:id` | Member | → `{id, publicKey, nameLocked, hasAddKey, members[], items[], invites[]}` | [2](../02-open-box.md) |
+| `GET /api/boxes/:id` | Member | → `{id, publicKey, nameLocked, hasAddKey, oldKeyLocked, members[], items[{…, classic}], invites[]}` | [2](../02-open-box.md) |
+| `POST /api/boxes/:id/upgrade` | Member, with the **old** access key | `{publicKey, access, nameLocked, member: {credentialId, envelope, nameLocked}, oldKeyLocked}` → `{ok}`. HTTP 409 if the box is already post-quantum | [2](../02-open-box.md#a-box-made-before-post-quantum-keys) |
+| `PUT /api/boxes/:id/items/:itemId` | Member | Form with `data` (and `label` if the item has one) → `{ok}`. Only for an item still locked to the old key | [2](../02-open-box.md#a-box-made-before-post-quantum-keys) |
 | `POST /api/boxes/:id/items` | Member | Form with `label` and `data` → `{id}` | [3](../03-add-item.md) |
 | `GET /api/boxes/:id/items/:itemId` | Member | → the data file (binary) | [3](../03-add-item.md) |
 | `DELETE /api/boxes/:id/items/:itemId` | Member | → `{ok}` | |
@@ -104,6 +108,23 @@ UPDATE boxes SET add_hash = ? WHERE id = ?;                     -- a new key, or
 SELECT id FROM boxes WHERE id = ? AND add_hash = ?;             -- check on POST /api/ingest/:id
 ```
 
+**Upgrade to post-quantum keys** (one transaction; the bearer is the old access key):
+
+```sql
+UPDATE boxes SET public_key = ?, access_hash = ?, name_locked = ?, old_key_locked = ?
+  WHERE id = ? AND access_hash = ? AND public_key NOT LIKE 'age1pq1%';   -- 0 rows: HTTP 409
+UPDATE members SET envelope = ?, name_locked = ? WHERE box_id = ? AND credential_id = ?;
+DELETE FROM members WHERE box_id = ? AND credential_id <> ?;             -- the others need new links
+DELETE FROM invites WHERE box_id = ?;                                    -- they hold the old key
+```
+
+A file from before the upgrade doesn't start with `age-encryption.org/v1\n-> mlkem768x25519 `. `PUT /items/:itemId` replaces only such an item. After it, and after the upgrade, the server clears `old_key_locked` if no such item is left:
+
+```sql
+UPDATE boxes SET old_key_locked = NULL WHERE id = ? AND old_key_locked IS NOT NULL AND NOT EXISTS (
+  SELECT 1 FROM items WHERE box_id = ? AND (substring(data_locked from 1 for 40) <> ? OR …label_locked…));
+```
+
 ## Limits
 
 | Limit | Value | Why |
@@ -120,6 +141,8 @@ The first version, which had accounts, made the live database on Vercel. A deplo
 - removes `NOT NULL` from old columns that the new version does not fill,
 - makes the new `members` table.
 
-The old rows stay. The new version never reads them: old boxes have no `access_hash`, so no access key opens them. A new box cannot use a box ID from the first version (HTTP 409). Later, nothing will use the old columns and old tables. Then a person can delete them. The old tables are `users`, `passkeys`, `sessions`, `webauthn_flows`, `memberships` and `ingest_tokens`.
+`UPGRADE_TO_PQ` adds the `old_key_locked` column to `boxes`.
+
+The old rows stay. The new version never reads them: old boxes have no `access_hash`, so no access key opens them. A new box cannot use a box ID from the first version (HTTP 409). Later, nothing will use the old columns and old tables. Then a person can delete them. The old tables are `users`, `passkeys`, `sessions`, `webauthn_flows`, `memberships` and `ingest_tokens`. Their files are X25519-only and are never upgraded, so deleting them also removes data that a future quantum computer could unlock.
 
 [← All documents](../README.md)

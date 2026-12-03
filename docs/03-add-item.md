@@ -55,9 +55,9 @@ The browser does the same recipe two times: for the label and for the note. This
 
 ```mermaid
 flowchart TD
-  BP["Box public key<br/>checked in scenario 2"] --> SS["A3. Shared secret"]
-  EK["A2. Temporary key pair"] --> SS
-  SS --> WK["A4. Wrap key"]
+  BP["Box public key<br/>checked in scenario 2"] --> EK["A2. Encapsulate<br/>ML-KEM-768 + X25519"]
+  EK --> SS["A3. Shared secret"]
+  SS --> WK["A4. HPKE key and nonce"]
   FK["A1. File key<br/>random 16 bytes"] --> ST["A4. Stanza<br/>file key, locked"]
   WK --> ST
   FK --> MAC["A5. Header check"]
@@ -73,22 +73,22 @@ flowchart TD
 
 | Step | Input | Method | Output | Goes to |
 |---|---|---|---|---|
-| A0. Label | The name, the type, the size and Tiger's name in the box (empty). | JSON text. | `{"name":"note.txt","type":"text/plain","size":21,"addedBy":""}` | The same recipe as A1–A6. The result is the label file, 262 bytes. Then A7. |
-| A1. File key | Random bytes. | Random 16 bytes. | `181d2143f6842c5f890af24f31f82511` | A4, A5, A6 |
-| A2. Temporary key pair | Random bytes. | X25519 key generation. | Temporary public part `AD54KjOicKeazfzd…` | A3, and the stanza line |
-| A3. Shared secret | The temporary private part (A2). The box public key `age13aa297n0wgzsleu3…`. | X25519 | `af7cc562dd4215b2…` | A4 |
-| A4. Lock the file key | The shared secret (A3). The file key (A1). | HKDF-SHA-256 makes the wrap key `727033c3be92eef8…`. ChaCha20-Poly1305 locks the file key. | Stanza body `KtdBzgL4Er4NWxoo…` | The header |
-| A5. Header check | The file key (A1). The header. | HKDF-SHA-256 makes the MAC key `64fe47e035af8b17…`. HMAC-SHA-256 makes the MAC. | MAC `Ybz7E174I61mgtDz…` | The header |
-| A6. Payload | The file key (A1). The note (21 bytes). | HKDF-SHA-256 with a random nonce `f00dc556ab7e9a0b…` makes the payload key `1b14184454168d49…`. ChaCha20-Poly1305 locks the note. | 53 bytes: a 16-byte nonce, 21 locked bytes, a 16-byte tag. | The data file |
-| A7. Send | The label file (A0) and the data file (221 bytes). The access key. | `POST /api/boxes/:id/items`, as two parts of a form: `label` and `data`. | The server checks the access key. It checks that each part starts with `age-encryption.org/v1`. Then it keeps them. | Part B |
+| A0. Label | The name, the type, the size and Tiger's name in the box (empty). | JSON text. | `{"name":"note.txt","type":"text/plain","size":21,"addedBy":""}` | The same recipe as A1–A6. The result is the label file, 1,721 bytes. Then A7. |
+| A1. File key | Random bytes. | Random 16 bytes. | `a2e10f94887fc69898b9c0f1bfc054db` | A4, A5, A6 |
+| A2. Encapsulate | The box public key `age1pq1ce9sxlyg8ez50…` (1,216 bytes: 1,184 for ML-KEM-768, 32 for X25519). Random bytes. | The ML-KEM-768 + X25519 hybrid KEM: an ML-KEM-768 encapsulation and an X25519 exchange with a temporary key pair. | Encapsulated key `GWQVeK/gz+yDEx3J…` (1,120 bytes) | A3, and the stanza line |
+| A3. Shared secret | The two secrets of A2 (ML-KEM-768 and X25519). | SHA3-256 combines them into one. To find it, an attacker must break both. | `5549ec20e1c249e1…` | A4 |
+| A4. Lock the file key | The shared secret (A3). The file key (A1). | HPKE (HKDF-SHA-256, with the label `age-encryption.org/mlkem768x25519`) makes the key `95de916198b04929…` and the nonce `6f6f4de7…`. ChaCha20-Poly1305 locks the file key. | Stanza body `QLimvynuJvaLQ/0e…` | The header |
+| A5. Header check | The file key (A1). The header. | HKDF-SHA-256 makes the MAC key `296a000283fb9998…`. HMAC-SHA-256 makes the MAC. | MAC `HeDrxJzajLhvSdnK…` | The header |
+| A6. Payload | The file key (A1). The note (21 bytes). | HKDF-SHA-256 with a random nonce `29d833cb21d03ca4…` makes the payload key `e7f3999eeaeaed1c…`. ChaCha20-Poly1305 locks the note. | 53 bytes: a 16-byte nonce, 21 locked bytes, a 16-byte tag. | The data file |
+| A7. Send | The label file (A0) and the data file (1,680 bytes). The access key. | `POST /api/boxes/:id/items`, as two parts of a form: `label` and `data`. | The server checks the access key. It checks that each part is an age file whose only recipient type is `mlkem768x25519`. Then it keeps them. | Part B |
 
 The data file, as the server keeps it:
 
 ```
 age-encryption.org/v1
--> X25519 AD54KjOicKeazfzd1FA/xo8LMpW2jYkZxPPY2m+GUR8
-KtdBzgL4Er4NWxoo845H/GYvQNx4h8YnB49HlcF46/Y
---- Ybz7E174I61mgtDzKu/w9B401BHoANVNRqlKya28DWQ
+-> mlkem768x25519 GWQVeK/gz+yDEx3Jwd5gOmSXD3d4awM8ruDxrQnq…
+QLimvynuJvaLQ/0exZ62EyBxryXHAuX1tT8xCaBQTp4
+--- HeDrxJzajLhvSdnKgARdOoGzmvTntVjm5QoLa4CA0jo
 [53 bytes: the note, locked]
 ```
 
@@ -98,25 +98,25 @@ The label file looks the same, with different values. The server cannot see the 
 
 | Key | Secret? | Where it comes from | What it does here |
 |---|---|---|---|
-| Box public key | No | The server. The browser checked it against the box private key. | Locks the two file keys (A3, A4). |
-| Temporary key pair | Yes, but only for a moment | Made in A2 | Makes the shared secret. The browser then forgets the private part. |
+| Box public key | No | The server. The browser checked it against the box private key. | Locks the two file keys (A2–A4). |
+| Encapsulation secrets | Yes, but only for a moment | Made in A2 | Make the shared secret. The browser then forgets them. |
 | File key | Yes | Made in A1 | Locks the note, through the payload key. |
 | Access key | Yes | Calculated when the box opened | Shows the server that a member sends the item. |
 | Passkey | Not used | | Adding needs no Face ID. |
 
 ### Another system adds an item
 
-A form tool or a script can add items too. A member makes an **add key** for it on the **Integration** tab of the box. The server keeps only the SHA-256 hash of the add key, for example `2e8700659d1ccec3…`.
+A form tool or a script can add items too. A member makes an **add key** for it on the **Integration** tab of the box. The server keeps only the SHA-256 hash of the add key, for example `50bf6bacb077ffe8…`.
 
-The other system needs the box public key and the add key. It cannot read, list or delete items, because it has no private key and no access key.
+The other system needs the box public key and the add key. It cannot read, list or delete items, because it has no private key and no access key. It needs [age](https://github.com/FiloSottile/age) v1.3.0 or later (or another tool with `age1pq1…` keys). The file must have the box key as its only recipient: the server refuses a file that is also locked to an X25519 key or any other key.
 
 ```
-age -r age13aa297n0wgzsleu3hhsptlpjajl6a4cwyvhy3fzplhgfk0hsauqqlklqjx answer.txt \
+age -r age1pq1ce9sxlyg8ez50dmf7… answer.txt \
   | curl --data-binary @- -H "Authorization: Bearer vlt_…" \
-    "https://vlt.i7r.tech/api/ingest/nbtYKFvPJE6MnspnIVuu4Q"
+    "https://vlt.i7r.tech/api/ingest/VqaQgwKerVQ6Ev1yw4Mckg"
 ```
 
-The age command does steps A1 to A6. It sends only the data file, with no label. So the members see the item as "From another app". A member can make a new add key. Then the old add key stops working.
+The public key is about 2,000 characters; it is cut short here. The age command does steps A1 to A6. It sends only the data file, with no label. So the members see the item as "From another app". A member can make a new add key. Then the old add key stops working.
 
 ## Part B: read the item
 
@@ -136,7 +136,7 @@ sequenceDiagram
   participant S as Server
   T->>B: Select the item
   B->>S: B1. GET /api/boxes/BOX_ID/items/ITEM_ID with the access key
-  S-->>B: The data file, 221 bytes
+  S-->>B: The data file, 1,680 bytes
   Note over B: B2. Unlock it with the box private key
   B->>T: The note
 ```
@@ -145,15 +145,15 @@ sequenceDiagram
 
 | Step | Input | Method | Output | Goes to |
 |---|---|---|---|---|
-| B1. Get the data file | The item ID. The access key. | `GET /api/boxes/:id/items/:itemId` | The data file, 221 bytes. | B2 |
-| B2. Unlock | The data file (B1). The box private key, from tab memory. | X25519 with the temporary public part `AD54KjOicKeazfzd…` gives the same shared secret `af7cc562dd4215b2…`. HKDF-SHA-256 gives the wrap key `7abc12d3…`. ChaCha20-Poly1305 unlocks the file key `181d2143…`. The payload key `1b141844…` unlocks the payload. | `Salary sheet: Nok 50k` | The screen |
+| B1. Get the data file | The item ID. The access key. | `GET /api/boxes/:id/items/:itemId` | The data file, 1,680 bytes. | B2 |
+| B2. Unlock | The data file (B1). The box private key, from tab memory. | ML-KEM-768 + X25519 with the encapsulated key `GWQVeK/gz+yDEx3J…` gives the same shared secret `5549ec20e1c249e1…`. HPKE gives the key `95de9161…`. ChaCha20-Poly1305 unlocks the file key `a2e10f94…`. The payload key `e7f3999e…` unlocks the payload. | `Salary sheet: Nok 50k` | The screen |
 
-**Why the shared secret is the same in A3 and B2.** X25519 gives one value from two different pairs:
+**Why the shared secret is the same in A3 and B2.** A KEM (key encapsulation mechanism) gives one value two ways:
 
-- the temporary private part and the box public key (when Tiger locks),
-- the box private key and the temporary public part (when a member unlocks).
+- from the box public key and random bytes (when Tiger locks), with the encapsulated key as a side result,
+- from the box private key and the encapsulated key (when a member unlocks).
 
-Only a person who has one of the two private parts can calculate the value.
+ML-KEM-768 and X25519 each do this, and SHA3-256 combines their two values. Only a person who has the box private key can calculate the value from the encapsulated key.
 
 ## Result
 
@@ -170,7 +170,7 @@ Only a person who has one of the two private parts can calculate the value.
 
 ## Technical details
 
-- [The X25519 stanza, header check and payload, step by step](technical/age-format.md)
+- [The mlkem768x25519 stanza, header check and payload, step by step](technical/age-format.md)
 - [The add key](technical/passkeys-and-access-keys.md#the-add-key)
 - [API calls and database statements](technical/api-and-sql.md)
 
